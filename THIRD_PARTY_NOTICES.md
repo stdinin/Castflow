@@ -1,6 +1,6 @@
 # Third-party notices
 
-This repository does not vendor the reference applications listed in docs/DESIGN.md. Their screenshots, binaries, fonts and source are not included. Do not import GPL or other third-party code without reviewing and preserving the applicable license obligations.
+This repository does not vendor the reference applications listed in docs/DESIGN.md or docs/COMPARISON_AND_ROADMAP.md (including FocusPodcast, which is licensed under GPL-3.0). Their screenshots, binaries, fonts, strings, and source code are not included; all podcast management, RSS/Atom, OPML, playback enhancement, chapter, and download management features in Castflow are independently implemented from scratch under this repository's MIT License. Do not import GPL or other third-party code without reviewing and preserving the applicable license obligations.
 
 Dependencies are resolved by Gradle: AndroidX/Compose/Media3/Palette, OkHttp, Kotlin and kotlinx.coroutines, Coil and Haze. These projects generally distribute under Apache-2.0; consult the exact resolved artifact POMs and upstream license files for authoritative terms and notices. Gradle wrapper code is from Gradle and distributed under Apache-2.0. MIT for this project's code does not replace dependency licenses. Android system fonts/icons are used through platform/AndroidX APIs; Apple fonts or SF Symbols files are not bundled.
 

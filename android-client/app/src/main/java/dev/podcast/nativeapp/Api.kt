@@ -15,7 +15,25 @@ import java.net.URLEncoder
 
 private val numericId = Regex("\\d+")
 
-data class PodcastItem(val id: String, val type: String, val title: String, val author: String, val artwork: String, val audio: String, val description: String, val duration: Long, val url: String = "", val showId: String = "", val feedUrl: String = "", val guid: String = "")
+internal fun isAppleCatalogId(id: String): Boolean = id.matches(numericId)
+
+data class PodcastItem(
+    val id: String,
+    val type: String,
+    val title: String,
+    val author: String,
+    val artwork: String,
+    val audio: String,
+    val description: String,
+    val duration: Long,
+    val url: String = "",
+    val showId: String = "",
+    val feedUrl: String = "",
+    val guid: String = "",
+    val pubDateMs: Long = 0L,
+    val chaptersUrl: String = "",
+    val fileSizeBytes: Long = 0L
+)
 data class EditorialSection(val id: String, val title: String, val items: List<PodcastItem>)
 data class BrowseCategory(val id: String, val title: String, val artwork: String, val route: String, val color: Long = 0xFFE9EDF4)
 data class PageResult<T>(val items: List<T>, val cursors: List<String> = emptyList())
@@ -130,9 +148,22 @@ fun JSONObject.item(): PodcastItem {
     }.ifBlank {
         Regex("/id(\\d+)").find(url)?.groupValues?.getOrNull(1).orEmpty()
     }
-    return PodcastItem(optString("id"), optString("type"), a.optString("name"), a.optString("artistName"),
-        a.optJSONObject("artwork")?.optString("url")?.replace("{w}","600")?.replace("{h}","600")?.replace("{f}","jpg") ?: "",
-        a.optString("assetUrl"), a.optJSONObject("description")?.optString("standard") ?: "", a.optLong("durationInMilliseconds"), url, showId, a.optString("feedUrl"), a.optString("guid"))
+    val pubDateMs = RssFeedParser.parseRssDateMs(a.optString("releaseDateTime"))
+    return PodcastItem(
+        optString("id"),
+        optString("type"),
+        a.optString("name"),
+        a.optString("artistName"),
+        a.optJSONObject("artwork")?.optString("url")?.replace("{w}", "600")?.replace("{h}", "600")?.replace("{f}", "jpg") ?: "",
+        a.optString("assetUrl"),
+        a.optJSONObject("description")?.optString("standard") ?: "",
+        a.optLong("durationInMilliseconds"),
+        url,
+        showId,
+        a.optString("feedUrl"),
+        a.optString("guid"),
+        pubDateMs
+    )
 }
 class Api(
     private val userToken: () -> String?,

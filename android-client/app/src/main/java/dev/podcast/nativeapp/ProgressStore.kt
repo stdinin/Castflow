@@ -1,26 +1,62 @@
 package dev.podcast.nativeapp
 
-import androidx.core.content.edit
-
 import android.content.Context
-import org.json.JSONObject
+import androidx.core.content.edit
+import java.time.Instant
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.time.Instant
+import org.json.JSONObject
+
+data class EpisodeProgressSnapshot(
+    val positionMs: Long,
+    val completed: Boolean,
+    val recordedAtMs: Long
+)
 
 class ProgressStore(context: Context) {
     private val prefs = context.getSharedPreferences("playback-progress", Context.MODE_PRIVATE)
-    private fun read(id: String): JSONObject? = runCatching { JSONObject(prefs.getString(id,null) ?: return null) }.getOrNull()
+    private val _revision = MutableStateFlow(0)
+    val revision: StateFlow<Int> = _revision.asStateFlow()
+
+    private fun read(id: String): JSONObject? =
+        runCatching { JSONObject(prefs.getString(id, null) ?: return null) }.getOrNull()
+
+    fun getLocal(id: String): EpisodeProgressSnapshot? = synchronized(lock) {
+        read(id)?.let(::toSnapshot)
+    }
+
+    fun allProgress(): Map<String, EpisodeProgressSnapshot> = synchronized(lock) {
+        prefs.all.mapNotNull { (id, raw) ->
+            val obj = runCatching { JSONObject(raw as String) }.getOrNull() ?: return@mapNotNull null
+            id to toSnapshot(obj)
+        }.toMap()
+    }
+
     fun record(id: String, position: Long, completed: Boolean): JSONObject {
-        val value = JSONObject().put("positionInMilliseconds", position.coerceAtLeast(0))
-            .put("completed", completed).put("recordedAtTimestamp", Instant.now().toString()).put("pending", true)
+        val value = JSONObject()
+            .put("positionInMilliseconds", position.coerceAtLeast(0))
+            .put("completed", completed)
+            .put("recordedAtTimestamp", Instant.now().toString())
+            .put("pending", isAppleCatalogId(id))
         synchronized(lock) { accept(id, value) }
         return value
     }
-    private fun accept(id: String, value: JSONObject) { prefs.edit { putString(id,value.toString()) } }
+
+    fun markCompleted(id: String, durationMs: Long, completed: Boolean): JSONObject {
+        val pos = if (completed) durationMs.coerceAtLeast(0L) else 0L
+        return record(id, pos, completed)
+    }
+
+    private fun accept(id: String, value: JSONObject) {
+        prefs.edit { putString(id, value.toString()) }
+        _revision.value += 1
+    }
 
     suspend fun resume(id: String, api: Api, signedIn: Boolean): Long {
-        val remote = if (signedIn) try {
+        val remote = if (signedIn && isAppleCatalogId(id)) try {
             api.playbackPosition(id)
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
@@ -38,16 +74,31 @@ class ProgressStore(context: Context) {
     companion object {
         private val lock = Any()
         private val syncLock = Mutex()
+
         internal fun newerProgress(local: JSONObject?, remote: JSONObject?): JSONObject? {
             fun time(value: JSONObject?) = runCatching {
                 Instant.parse(value?.optString("recordedAtTimestamp"))
             }.getOrDefault(Instant.EPOCH)
             return if (remote != null && time(remote) > time(local)) remote else local
         }
+
         internal fun resumePosition(value: JSONObject?): Long =
             if (value?.optBoolean("completed") == true) 0 else value?.optLong("positionInMilliseconds")?.coerceAtLeast(0) ?: 0
+
+        internal fun toSnapshot(value: JSONObject): EpisodeProgressSnapshot {
+            val ts = runCatching {
+                Instant.parse(value.optString("recordedAtTimestamp")).toEpochMilli()
+            }.getOrDefault(0L)
+            return EpisodeProgressSnapshot(
+                positionMs = value.optLong("positionInMilliseconds", 0L).coerceAtLeast(0L),
+                completed = value.optBoolean("completed", false),
+                recordedAtMs = ts
+            )
+        }
     }
+
     suspend fun sync(id: String, value: JSONObject, api: Api) {
+        if (!isAppleCatalogId(id)) return
         syncLock.withLock {
             val timestamp = value.getString("recordedAtTimestamp")
             api.savePosition(id, value.getLong("positionInMilliseconds"), value.optBoolean("completed"), timestamp)
@@ -57,9 +108,11 @@ class ProgressStore(context: Context) {
             }
         }
     }
+
     internal fun pendingRecords(): List<Pair<String, JSONObject>> = synchronized(lock) {
-        pendingProgressRecords(prefs.all)
+        pendingProgressRecords(prefs.all).filter { (id, _) -> isAppleCatalogId(id) }
     }
+
     suspend fun flushPending(api: Api): Int {
         var synced = 0
         pendingRecords().forEach { (id, value) ->

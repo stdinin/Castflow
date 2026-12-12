@@ -32,4 +32,15 @@ class GlassMenuTest {
             )
         )
     }
+
+    @Test fun primaryMenuIncludesOptionalRssAndOpmlActionsWhenProvided() {
+        val defaultActions = primaryMenuActions({}, {}, {}, {})
+        assertEquals(listOf("编辑置顶项", "编辑类别", "设置", "账户"), defaultActions.map { it.title })
+
+        val extendedActions = primaryMenuActions({}, {}, {}, {}, onSubscribeRss = {}, onManageOpml = {})
+        assertEquals(
+            listOf("订阅 RSS", "导入/导出 OPML", "编辑置顶项", "编辑类别", "设置", "账户"),
+            extendedActions.map { it.title }
+        )
+    }
 }

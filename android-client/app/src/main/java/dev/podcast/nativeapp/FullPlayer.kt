@@ -44,6 +44,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -166,6 +167,11 @@ fun FullPlayer(
     loading: Boolean,
     player: Player?,
     subtitles: SubtitleManager,
+    chapterRepository: ChapterRepository,
+    playbackPreferences: PlaybackPreferences,
+    localStore: LocalPodcastStore,
+    isSaved: Boolean,
+    isDownloaded: Boolean,
     expandProgress: MutableFloatState,
     sourceBounds: Rect?,
     sourceCoverBounds: Rect?,
@@ -176,7 +182,11 @@ fun FullPlayer(
     onSpeed: (Float) -> Unit,
     onQueue: () -> Unit,
     onSave: () -> Unit,
+    onDownload: () -> Unit,
+    onEpisodeInfo: () -> Unit,
     onSleep: (Int) -> Unit,
+    onExtendSleep: (Int) -> Unit,
+    onSleepEndOfEpisode: () -> Unit,
     onStatusCoverage: (Boolean) -> Unit
 ) {
     val extracted = rememberArtworkColors(item.artwork)
@@ -190,7 +200,20 @@ fun FullPlayer(
     var normalMenuAnchor by remember { mutableStateOf<Rect?>(null) }
     var subtitleMenuAnchor by remember { mutableStateOf<Rect?>(null) }
     var sleep by remember { mutableStateOf(false) }
-    var speed by remember { mutableStateOf(false) }
+    var speedSheet by remember { mutableStateOf(false) }
+    var effectsSheet by remember { mutableStateOf(false) }
+    var chaptersSheet by remember { mutableStateOf(false) }
+    val playbackSettings by playbackPreferences.state.collectAsStateWithLifecycle()
+    val sleepTimer by PlaybackRuntimeState.sleepTimer.collectAsStateWithLifecycle()
+    val activeSpeed by PlaybackRuntimeState.activeSpeed.collectAsStateWithLifecycle()
+    val activeAudioConfig by PlaybackRuntimeState.activeAudioConfig.collectAsStateWithLifecycle()
+    val usingShowOverride by PlaybackRuntimeState.usingShowOverride.collectAsStateWithLifecycle()
+    val localRevision by localStore.revision.collectAsStateWithLifecycle()
+    val showSettings = remember(item.showId, localRevision) {
+        item.showId.takeIf(String::isNotBlank)?.let(localStore::showSettings)
+    }
+    var episodeChapters by remember(item.id) { mutableStateOf<List<EpisodeChapter>>(emptyList()) }
+    var currentPosForChapters by remember(item.id) { mutableLongStateOf(0L) }
     val measuredCoverBounds = remember { AtomicReference<Rect?>(null) }
     val subtitleState by subtitles.state.collectAsStateWithLifecycle()
     val subtitleEnabled by subtitles.enabled.collectAsStateWithLifecycle()
@@ -207,7 +230,19 @@ fun FullPlayer(
             ?.currentPosition
             ?.coerceAtLeast(0L)
             ?: 0L
+        currentPosForChapters = position
         subtitles.load(item, position)
+        episodeChapters = runCatching { chapterRepository.loadChapters(item) }.getOrDefault(emptyList())
+    }
+    LaunchedEffect(item.id, playing, episodeChapters.size) {
+        if (episodeChapters.isNotEmpty() && player != null) {
+            while (true) {
+                val active = player.takeIf { it.currentMediaItem?.mediaId == item.id }
+                currentPosForChapters = active?.currentPosition?.coerceAtLeast(0L) ?: 0L
+                if (!playing) break
+                delay(1_000)
+            }
+        }
     }
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
@@ -303,8 +338,9 @@ fun FullPlayer(
         }.collect { coverageCallback(it) }
     }
 
+    val anySheetOpen = menu || speedSheet || sleep || effectsSheet || chaptersSheet
     if (Build.VERSION.SDK_INT >= 33) {
-        PredictiveBackHandler(enabled = !menu && !speed && !sleep && !closing && !subtitlesOpen) { events ->
+        PredictiveBackHandler(enabled = !anySheetOpen && !closing && !subtitlesOpen) { events ->
             trackingBack = true
             try {
                 animationJob?.cancel()
@@ -320,9 +356,9 @@ fun FullPlayer(
             closePlayer()
         }
     } else {
-        BackHandler(enabled = !menu && !speed && !sleep && !closing && !subtitlesOpen) { closePlayer() }
+        BackHandler(enabled = !anySheetOpen && !closing && !subtitlesOpen) { closePlayer() }
     }
-    BackHandler(enabled = subtitlesOpen && !menu && !speed && !sleep) { subtitlesOpen = false }
+    BackHandler(enabled = subtitlesOpen && !anySheetOpen) { subtitlesOpen = false }
 
     val showMorphGlass by remember { derivedStateOf { expandProgress.floatValue < .999f } }
     CompositionLocalProvider(LocalGlassState provides playerGlass) {
@@ -427,6 +463,7 @@ fun FullPlayer(
                             if (subtitleProgress > .001f) {
                                 SubtitleCompactHeader(
                                     item = item,
+                                    isSaved = isSaved,
                                     progress = subtitleProgress,
                                     palette = palette,
                                     onSave = onSave,
@@ -486,6 +523,7 @@ fun FullPlayer(
                                     ) {
                                         NormalPlayerIdentity(
                                             item = item,
+                                            isSaved = isSaved,
                                             coverSize = coverDp,
                                             palette = palette,
                                             onSave = onSave,
@@ -518,36 +556,85 @@ fun FullPlayer(
                                         )
                                     }
                                 }
+                                if (episodeChapters.isNotEmpty() && subtitleProgress < .5f) {
+                                    val activeChapter = ChapterParser.currentChapterIndex(episodeChapters, currentPosForChapters)
+                                        .takeIf { it in episodeChapters.indices }
+                                        ?.let { episodeChapters[it] }
+                                        ?: episodeChapters.first()
+                                    Row(
+                                        Modifier
+                                            .padding(top = 6.dp, bottom = 2.dp)
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(palette.foreground.copy(alpha = .12f))
+                                            .glassTap { chaptersSheet = true }
+                                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        LocalizedIcon(Icons.AutoMirrored.Rounded.FormatListBulleted, null, Modifier.size(14.dp), tint = palette.foreground.copy(alpha = .85f))
+                                        Text(
+                                            activeChapter.title,
+                                            color = palette.foreground.copy(alpha = .90f),
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
                                 key(item.id) { PlaybackTimeline(player, item.id, palette, onSeek) }
                                 val sideControl = lerp(64.dp, 42.dp, subtitleProgress)
                                 val playControl = lerp(84.dp, 52.dp, subtitleProgress)
                                 val sideIcon = lerp(40.dp, 27.dp, subtitleProgress)
                                 val playIcon = lerp(76.dp, 46.dp, subtitleProgress)
+                                val rewindMs = playbackSettings.rewindSeconds * 1_000L
+                                val forwardMs = playbackSettings.forwardSeconds * 1_000L
+                                val effectsActive = activeAudioConfig.skipSilence || activeAudioConfig.loudnessBoost || activeAudioConfig.monoAudio
                                 Row(
                                     Modifier
                                         .fillMaxWidth()
-                                        .padding(vertical = lerp(if (shortLayout) 10.dp else 32.dp, 6.dp, subtitleProgress)),
+                                        .padding(vertical = lerp(if (shortLayout) 10.dp else 28.dp, 6.dp, subtitleProgress)),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    SoftTextButton(onClick = { speed = true }) {
-                                        LocalizedText(
-                                            "倍速",
+                                    Box(
+                                        Modifier
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .background(
+                                                palette.foreground.copy(
+                                                    alpha = if (kotlin.math.abs(activeSpeed - 1f) > 0.02f) .18f else .08f
+                                                )
+                                            )
+                                            .glassTap { speedSheet = true }
+                                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            formatSpeedLabel(activeSpeed),
                                             color = palette.foreground,
-                                            fontSize = lerpFloat(16f, 12f, subtitleProgress).sp
+                                            fontSize = lerpFloat(14f, 12f, subtitleProgress).sp,
+                                            fontWeight = FontWeight.SemiBold
                                         )
                                     }
                                     SoftIconButton(
                                         onClick = {
                                             player?.let {
-                                                onSeek((it.currentPosition - 15000).coerceAtLeast(0))
+                                                onSeek((it.currentPosition - rewindMs).coerceAtLeast(0))
                                             }
                                         },
                                         Modifier.size(sideControl),
                                         enabled = player?.currentMediaItem?.mediaId == item.id &&
                                             player.isCurrentMediaItemSeekable && player.duration > 0
                                     ) {
-                                        LocalizedIcon(Icons.Rounded.Replay, "后退15秒", Modifier.size(sideIcon))
+                                        Box(contentAlignment = Alignment.Center) {
+                                            LocalizedIcon(Icons.Rounded.Replay, "快退", Modifier.size(sideIcon))
+                                            Text(
+                                                playbackSettings.rewindSeconds.toString(),
+                                                color = palette.foreground,
+                                                fontSize = lerpFloat(10f, 8f, subtitleProgress).sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(top = 3.dp)
+                                            )
+                                        }
                                     }
                                     SoftIconButton(onToggle, Modifier.size(playControl), enabled = !loading) {
                                         if (loading) {
@@ -563,23 +650,37 @@ fun FullPlayer(
                                     SoftIconButton(
                                         onClick = {
                                             player?.let {
-                                                onSeek((it.currentPosition + 30000).coerceAtMost(it.duration))
+                                                onSeek((it.currentPosition + forwardMs).coerceAtMost(it.duration))
                                             }
                                         },
                                         Modifier.size(sideControl),
                                         enabled = player?.currentMediaItem?.mediaId == item.id &&
                                             player.isCurrentMediaItemSeekable && player.duration > 0
                                     ) {
-                                        LocalizedIcon(Icons.Rounded.Forward30, "前进30秒", Modifier.size(sideIcon))
+                                        Box(contentAlignment = Alignment.Center) {
+                                            LocalizedIcon(Icons.Rounded.Refresh, "快进", Modifier.size(sideIcon))
+                                            Text(
+                                                playbackSettings.forwardSeconds.toString(),
+                                                color = palette.foreground,
+                                                fontSize = lerpFloat(10f, 8f, subtitleProgress).sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(top = 3.dp)
+                                            )
+                                        }
                                     }
-                                    SoftIconButton(
-                                        onClick = { sleep = true },
-                                        Modifier.size(lerp(48.dp, 38.dp, subtitleProgress))
+                                    Box(
+                                        Modifier
+                                            .size(lerp(44.dp, 36.dp, subtitleProgress))
+                                            .clip(CircleShape)
+                                            .background(palette.foreground.copy(alpha = if (effectsActive) .20f else .08f))
+                                            .glassTap { effectsSheet = true },
+                                        contentAlignment = Alignment.Center
                                     ) {
                                         LocalizedIcon(
-                                            Icons.Rounded.Bedtime,
-                                            "睡眠定时",
-                                            Modifier.size(lerp(28.dp, 22.dp, subtitleProgress))
+                                            Icons.Rounded.GraphicEq,
+                                            "音频增强",
+                                            Modifier.size(lerp(24.dp, 20.dp, subtitleProgress)),
+                                            tint = palette.foreground
                                         )
                                     }
                                 }
@@ -607,11 +708,58 @@ fun FullPlayer(
                                             tint = palette.foreground
                                         )
                                     }
+                                    Box(
+                                        Modifier
+                                            .size(lerp(46.dp, 40.dp, subtitleProgress))
+                                            .clip(CircleShape)
+                                            .background(
+                                                palette.foreground.copy(
+                                                    alpha = if (episodeChapters.isNotEmpty()) .14f else .06f
+                                                )
+                                            )
+                                            .glassTap {
+                                                if (episodeChapters.isNotEmpty()) chaptersSheet = true else onEpisodeInfo()
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        LocalizedIcon(
+                                            Icons.AutoMirrored.Rounded.FormatListBulleted,
+                                            "章节",
+                                            Modifier.size(lerp(24.dp, 20.dp, subtitleProgress)),
+                                            tint = palette.foreground
+                                        )
+                                    }
+                                    Row(
+                                        Modifier
+                                            .height(lerp(46.dp, 40.dp, subtitleProgress))
+                                            .clip(RoundedCornerShape(23.dp))
+                                            .background(
+                                                palette.foreground.copy(
+                                                    alpha = if (sleepTimer.active) .20f else .06f
+                                                )
+                                            )
+                                            .glassTap { sleep = true }
+                                            .padding(horizontal = if (sleepTimer.active) 12.dp else 11.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        LocalizedIcon(
+                                            Icons.Rounded.Bedtime,
+                                            "睡眠定时",
+                                            Modifier.size(lerp(24.dp, 20.dp, subtitleProgress)),
+                                            tint = palette.foreground
+                                        )
+                                        if (sleepTimer.active) {
+                                            Text(
+                                                if (sleepTimer.endOfEpisode) localizedString("本集") else clock(sleepTimer.remainingMs),
+                                                color = palette.foreground,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
                                     SoftIconButton(onClick = onQueue) {
                                         LocalizedIcon(Icons.AutoMirrored.Rounded.QueueMusic, "待播列表")
-                                    }
-                                    SoftIconButton(onClick = { sleep = true }) {
-                                        LocalizedIcon(Icons.Rounded.Bedtime, "睡眠定时")
                                     }
                                 }
                             }
@@ -746,37 +894,117 @@ fun FullPlayer(
             menuAnchor?.let { anchor ->
                 GlassMenu(
                     anchorBounds = anchor,
-                    actions = listOf(
-                        GlassMenuAction("播放速度", Icons.Rounded.Speed) { speed = true },
-                        GlassMenuAction("睡眠定时", Icons.Rounded.Bedtime) { sleep = true }
-                    ),
+                    actions = buildList {
+                        add(GlassMenuAction("单集详情", Icons.Rounded.Info) { onEpisodeInfo() })
+                        if (episodeChapters.isNotEmpty()) {
+                            add(GlassMenuAction("章节", Icons.AutoMirrored.Rounded.FormatListBulleted) { chaptersSheet = true })
+                        }
+                        add(GlassMenuAction("音频增强", Icons.Rounded.GraphicEq) { effectsSheet = true })
+                        add(GlassMenuAction("播放速度", Icons.Rounded.Speed) { speedSheet = true })
+                        add(GlassMenuAction("睡眠定时", Icons.Rounded.Bedtime, dividerAfter = true) { sleep = true })
+                        add(
+                            GlassMenuAction(
+                                if (isDownloaded) "删除下载" else "下载",
+                                if (isDownloaded) Icons.Rounded.Delete else Icons.Rounded.Download
+                            ) { onDownload() }
+                        )
+                    },
                     onDismiss = { menu = false },
                     inline = true
                 )
             }
         }
-        if (speed) {
-            SoftOptions(
-                "播放速度",
-                listOf(.75f, 1f, 1.25f, 1.5f, 1.75f, 2f).map { rate ->
-                    "${rate}×" to {
+        if (speedSheet) {
+            PlaybackSpeedSheet(
+                currentSpeed = activeSpeed,
+                showId = item.showId,
+                hasShowCustomSpeed = showSettings?.customSpeed != null,
+                onApplyGlobal = { rate ->
+                    playbackPreferences.update { it.copy(defaultSpeed = rate) }
+                    onSpeed(rate)
+                    PlaybackService.active?.applyAudioPreferences()
+                },
+                onApplyShow = { rate ->
+                    if (item.showId.isNotBlank()) {
+                        localStore.updateShowSettings(item.showId) { it.copy(customSpeed = rate) }
                         onSpeed(rate)
-                        speed = false
+                        PlaybackService.active?.applyAudioPreferences()
                     }
                 },
-                { speed = false }
+                onClearShowSpeed = {
+                    if (item.showId.isNotBlank()) {
+                        localStore.updateShowSettings(item.showId) { it.copy(customSpeed = null) }
+                        onSpeed(playbackSettings.defaultSpeed)
+                        PlaybackService.active?.applyAudioPreferences()
+                    }
+                },
+                onDismiss = { speedSheet = false }
+            )
+        }
+        if (effectsSheet) {
+            AudioEffectsSheet(
+                settings = playbackSettings,
+                showOverrideActive = usingShowOverride && showSettings?.useCustomEffects == true,
+                activeConfig = activeAudioConfig,
+                onToggleSkipSilence = { enabled ->
+                    if (showSettings?.useCustomEffects == true && item.showId.isNotBlank()) {
+                        localStore.updateShowSettings(item.showId) { it.copy(skipSilence = enabled) }
+                    } else {
+                        playbackPreferences.update { it.copy(skipSilence = enabled) }
+                    }
+                    PlaybackService.active?.applyAudioPreferences()
+                },
+                onToggleLoudness = { enabled ->
+                    if (showSettings?.useCustomEffects == true && item.showId.isNotBlank()) {
+                        localStore.updateShowSettings(item.showId) { it.copy(loudnessBoost = enabled) }
+                    } else {
+                        playbackPreferences.update { it.copy(loudnessBoost = enabled) }
+                    }
+                    PlaybackService.active?.applyAudioPreferences()
+                },
+                onToggleMono = { enabled ->
+                    if (showSettings?.useCustomEffects == true && item.showId.isNotBlank()) {
+                        localStore.updateShowSettings(item.showId) { it.copy(monoAudio = enabled) }
+                    } else {
+                        playbackPreferences.update { it.copy(monoAudio = enabled) }
+                    }
+                    PlaybackService.active?.applyAudioPreferences()
+                },
+                onToggleRewindAfterPause = { enabled ->
+                    playbackPreferences.update { it.copy(rewindAfterPause = enabled) }
+                },
+                onSelectRewindSeconds = { sec ->
+                    playbackPreferences.update { it.copy(rewindSeconds = sec) }
+                },
+                onSelectForwardSeconds = { sec ->
+                    playbackPreferences.update { it.copy(forwardSeconds = sec) }
+                },
+                onClearShowOverride = {
+                    if (item.showId.isNotBlank()) {
+                        localStore.updateShowSettings(item.showId) { it.copy(useCustomEffects = false) }
+                        PlaybackService.active?.applyAudioPreferences()
+                    }
+                },
+                onDismiss = { effectsSheet = false }
             )
         }
         if (sleep) {
-            SoftOptions(
-                "睡眠定时",
-                listOf(0, 15, 30, 45, 60).map { minutes ->
-                    (if (minutes == 0) "取消定时" else "$minutes 分钟后暂停") to {
-                        onSleep(minutes)
-                        sleep = false
-                    }
-                },
-                { sleep = false }
+            SleepTimerSheet(
+                timerState = sleepTimer,
+                onSetMinutes = onSleep,
+                onExtendMinutes = onExtendSleep,
+                onSetEndOfEpisode = onSleepEndOfEpisode,
+                onCancel = { onSleep(0) },
+                onDismiss = { sleep = false }
+            )
+        }
+        if (chaptersSheet) {
+            ChaptersSheet(
+                chapters = episodeChapters,
+                currentPositionMs = currentPosForChapters,
+                episodeDurationMs = player?.duration?.coerceAtLeast(0L) ?: item.duration,
+                onSeek = onSeek,
+                onDismiss = { chaptersSheet = false }
             )
         }
         }
@@ -786,6 +1014,7 @@ fun FullPlayer(
 @Composable
 private fun NormalPlayerIdentity(
     item: PodcastItem,
+    isSaved: Boolean,
     coverSize: androidx.compose.ui.unit.Dp,
     palette: ArtworkColors,
     onSave: () -> Unit,
@@ -827,9 +1056,12 @@ private fun NormalPlayerIdentity(
         Row(Modifier.offset(x = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             SoftIconButton(
                 onSave,
-                Modifier.background(palette.foreground.copy(alpha = .12f), RoundedCornerShape(50))
+                Modifier.background(palette.foreground.copy(alpha = if (isSaved) .22f else .12f), RoundedCornerShape(50))
             ) {
-                LocalizedIcon(Icons.Rounded.StarOutline, "保存单集")
+                LocalizedIcon(
+                    if (isSaved) Icons.Rounded.Star else Icons.Rounded.StarOutline,
+                    if (isSaved) "取消保存" else "保存单集"
+                )
             }
             SoftIconButton(
                 onClick = onMore,
@@ -844,6 +1076,7 @@ private fun NormalPlayerIdentity(
 @Composable
 private fun SubtitleCompactHeader(
     item: PodcastItem,
+    isSaved: Boolean,
     progress: Float,
     palette: ArtworkColors,
     onSave: () -> Unit,
@@ -884,7 +1117,11 @@ private fun SubtitleCompactHeader(
             )
         }
         SoftIconButton(onSave, Modifier.size(38.dp)) {
-            LocalizedIcon(Icons.Rounded.StarOutline, "保存单集", Modifier.size(21.dp))
+            LocalizedIcon(
+                if (isSaved) Icons.Rounded.Star else Icons.Rounded.StarOutline,
+                if (isSaved) "取消保存" else "保存单集",
+                Modifier.size(21.dp)
+            )
         }
         SoftIconButton(
             onClick = onMore,

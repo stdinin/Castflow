@@ -4,6 +4,11 @@ import androidx.core.net.toUri
 import androidx.core.content.edit
 
 import android.content.ComponentName
+import android.text.format.Formatter
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
@@ -194,6 +199,36 @@ class MainActivity : ComponentActivity() {
     }
     var layoutRevision by remember { mutableIntStateOf(0) }
     val libraryRevision by viewModel.libraryRevision.collectAsStateWithLifecycle()
+    val localRevision by viewModel.localStore.revision.collectAsStateWithLifecycle()
+    val progressRevision by viewModel.progress.revision.collectAsStateWithLifecycle()
+    val downloadEntries by viewModel.downloadEntries.collectAsStateWithLifecycle()
+    val downloadStorageBytes by viewModel.downloadStorageBytes.collectAsStateWithLifecycle()
+    val appleFollowedIds by viewModel.appleFollowedShowIds.collectAsStateWithLifecycle()
+    val appleSavedIds by viewModel.appleSavedEpisodeIds.collectAsStateWithLifecycle()
+    val rssPreview by viewModel.rssPreview.collectAsStateWithLifecycle()
+    val opmlImport by viewModel.opmlImport.collectAsStateWithLifecycle()
+    val refreshingRss by viewModel.refreshingRss.collectAsStateWithLifecycle()
+    val playbackSettings by viewModel.playbackPreferences.state.collectAsStateWithLifecycle()
+    val activeSpeed by PlaybackRuntimeState.activeSpeed.collectAsStateWithLifecycle()
+    val localSnapshot = remember(localRevision) { viewModel.localStore.current() }
+    val progressMap = remember(progressRevision) { viewModel.progress.allProgress() }
+    val downloadedIds = remember(downloadEntries) {
+        downloadEntries.filterValues { it.completed }.keys
+    }
+    val playedIds = remember(progressMap) {
+        progressMap.filterValues { it.completed }.keys
+    }
+    val allSavedIds = remember(localRevision, appleSavedIds) {
+        localSnapshot.localSavedEpisodes.map { it.id }.toSet() + appleSavedIds
+    }
+    val allTags = remember(localRevision) { viewModel.localStore.allTags() }
+    val tagsByShowId = remember(localRevision) { viewModel.localStore.tagsByShowId() }
+    val unplayedCountByShowId = remember(localRevision, progressRevision) {
+        localSnapshot.rssSubscriptions.associate { sub ->
+            sub.show.id to sub.episodes.count { ep -> progressMap[ep.id]?.completed != true }
+        }
+    }
+    val latestEpisodeMsByShowId = remember(localRevision) { viewModel.localStore.latestEpisodeMsByShowId() }
     val effectiveLayoutRevision = layoutRevision + libraryRevision
     var menu by remember { mutableStateOf(false) }
     var menuAnchor by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
@@ -201,6 +236,15 @@ class MainActivity : ComponentActivity() {
     var appSettings by remember { mutableStateOf(false) }
     var updateDialog by remember { mutableStateOf(false) }
     var updateGlassState by remember { mutableStateOf<HazeState?>(null) }
+    var rssSheetInitialUrl by remember { mutableStateOf<String?>(null) }
+    var opmlSheet by remember { mutableStateOf(false) }
+    var showSettingsTarget by remember { mutableStateOf<PodcastItem?>(null) }
+    var selectedLibraryTag by remember { mutableStateOf("") }
+    var downloadFilter by remember { mutableStateOf(DownloadFilterMode.ALL) }
+    var showEpisodeSearch by remember { mutableStateOf(false) }
+    var episodeSearchQuery by remember { mutableStateOf("") }
+    var episodeFilterOverride by remember { mutableStateOf<EpisodeFilterMode?>(null) }
+    var episodeSortOverride by remember { mutableStateOf<EpisodeSortOrder?>(null) }
     val query = uiState.query
     val submittedQuery = uiState.submittedQuery
     val searchCategory = uiState.searchCategory
@@ -230,7 +274,13 @@ class MainActivity : ComponentActivity() {
             fullPlayer = true
         }
     }
-    LaunchedEffect(detail?.id) { compact = detail != null }
+    LaunchedEffect(detail?.id) {
+        compact = detail != null
+        showEpisodeSearch = false
+        episodeSearchQuery = ""
+        episodeFilterOverride = null
+        episodeSortOverride = null
+    }
     LaunchedEffect(shortcutRequest) {
         if(shortcutRequest > 0) shortcutDestination?.let { destination ->
             auth = false
@@ -247,6 +297,40 @@ class MainActivity : ComponentActivity() {
     var player by remember { mutableStateOf<MediaController?>(null) }
     val snackbar = remember { SnackbarHostState() }
     suspend fun SnackbarHostState.showLocalizedSnackbar(message: String) = showSnackbar(uiText(message,context))
+    val opmlOpenLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            runCatching {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        stream.readBytes().toString(Charsets.UTF_8)
+                    } ?: error("无法读取所选文件")
+                }
+            }.onSuccess { xml ->
+                viewModel.loadOpmlText(xml)
+                opmlSheet = true
+            }.onFailure { err ->
+                snackbar.showLocalizedSnackbar(err.message ?: "无法读取所选文件")
+            }
+        }
+    }
+    val opmlExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/xml")) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            runCatching {
+                val xml = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { viewModel.buildOpmlExportXml() }
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(xml.toByteArray(Charsets.UTF_8))
+                    } ?: error("无法写入导出文件")
+                }
+            }.onSuccess {
+                snackbar.showLocalizedSnackbar("已导出 OPML")
+            }.onFailure { err ->
+                snackbar.showLocalizedSnackbar(err.message ?: "OPML 导出失败")
+            }
+        }
+    }
     LaunchedEffect(viewModel) {
         viewModel.messages.collect { message -> snackbar.showLocalizedSnackbar(message) }
     }
@@ -260,9 +344,9 @@ class MainActivity : ComponentActivity() {
         val media = p?.currentMediaItem
         if (media == null) current = null
         else if (current?.id != media.mediaId) {
-            val metadata = media.mediaMetadata
-            current = PodcastItem(media.mediaId, "podcast-episodes", metadata.title?.toString().orEmpty(),
-                metadata.artist?.toString().orEmpty(), metadata.artworkUri?.toString().orEmpty(), "", "", p.duration.coerceAtLeast(0))
+            val fromMedia = media.toPodcastItem(p.duration.coerceAtLeast(0))
+            val localMatch = viewModel.localStore.findEpisode(media.mediaId)
+            current = if (localMatch != null) mergeEpisodeMetadata(fromMedia, localMatch) else fromMedia
         }
     }
     DisposableEffect(player) {
@@ -336,41 +420,95 @@ class MainActivity : ComponentActivity() {
         }, context.mainExecutor)
         onDispose { disposed = true; MediaController.releaseFuture(future) }
     }
-    fun play(item: PodcastItem, enqueue: Boolean = false, queueItems: List<PodcastItem> = emptyList()) {
-        val request = if(enqueue) playbackRequest else viewModel.newPlaybackRequest()
-        if(!enqueue) pendingPlayback = item
+    fun play(
+        item: PodcastItem,
+        enqueue: Boolean = false,
+        playNext: Boolean = false,
+        startAtMs: Long? = null,
+        queueItems: List<PodcastItem> = emptyList()
+    ) {
+        val queueOnly = enqueue || playNext
+        val request = if (queueOnly) playbackRequest else viewModel.newPlaybackRequest()
+        if (!queueOnly) pendingPlayback = item
         scope.launch {
-        try {
-            val ep = kotlinx.coroutines.withTimeout(30000) { if (item.audio.isBlank()) api.episode(item.id) else item }
-            if(!enqueue && request != playbackRequest) return@launch
-            if (ep.audio.isBlank()) { if(!enqueue && request == playbackRequest) pendingPlayback = null; snackbar.showLocalizedSnackbar("本单集未提供可用的公开音频"); return@launch }
-            val controller = player ?: run { if(!enqueue && request == playbackRequest) pendingPlayback = null; snackbar.showLocalizedSnackbar("播放器正在连接，请重试"); return@launch }
-            fun media(item: PodcastItem) = MediaItem.Builder().setMediaId(item.id).setUri(item.audio).setMediaMetadata(MediaMetadata.Builder().setTitle(item.title).setArtist(item.author).setArtworkUri(item.artwork.toUri()).build()).build()
-            val media = media(ep)
-            if (enqueue) { controller.addMediaItem(media); if(controller.mediaItemCount == 1) controller.prepare(); snackbar.showLocalizedSnackbar("已加入待播列表"); return@launch }
-            val resume = kotlinx.coroutines.withTimeout(30000) { progress.resume(ep.id,api,signedIn) }
-            if(request != playbackRequest) return@launch
-            current = ep
-            val contextualQueue = if(queueItems.none { it.id == ep.id } && ep.showId.isNotBlank()) {
-                try { api.episodes(ep.showId).items }
-                catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                catch (_: Exception) { emptyList() }
-            } else queueItems
-            if(request != playbackRequest) return@launch
-            val playbackQueue = buildPlaybackQueue(ep, contextualQueue)
-            val currentIndex = playbackQueue.indexOfFirst { it.id == ep.id }.coerceAtLeast(0)
-            controller.setMediaItems(playbackQueue.map(::media), currentIndex, resume)
-            controller.prepare(); controller.setPlaybackSpeed(libraryPreferences.prefs.getFloat("speed",1f)); controller.play()
-        } catch (e: Exception) {
-            if(e is kotlinx.coroutines.CancellationException && e !is kotlinx.coroutines.TimeoutCancellationException) throw e
-            if(!enqueue && request == playbackRequest) pendingPlayback = null
-            if(enqueue || request == playbackRequest) snackbar.showLocalizedSnackbar(if(e is kotlinx.coroutines.TimeoutCancellationException) "音频加载超时，请重试" else e.message ?: "无法播放")
-        } finally { if(!enqueue && request == playbackRequest) pendingPlayback = null }
-    } }
-    fun update(item: PodcastItem, add: Boolean) { if (!signedIn) { auth = true; return }; scope.launch {
-        try { api.update(item, add); snackbar.showLocalizedSnackbar(if (add) "已提交，正在更新资料库" else "已移除"); viewModel.refresh() }
-        catch (e: Exception) { snackbar.showLocalizedSnackbar(e.message ?: "操作失败") }
-    } }
+            try {
+                val ep = kotlinx.coroutines.withTimeout(30000) { viewModel.resolveLocalOrRemoteAudio(item) }
+                if (!queueOnly && request != playbackRequest) return@launch
+                if (ep.audio.isBlank()) {
+                    if (!queueOnly && request == playbackRequest) pendingPlayback = null
+                    snackbar.showLocalizedSnackbar("本单集未提供可用的公开音频")
+                    return@launch
+                }
+                val controller = player ?: run {
+                    if (!queueOnly && request == playbackRequest) pendingPlayback = null
+                    snackbar.showLocalizedSnackbar("播放器正在连接，请重试")
+                    return@launch
+                }
+                fun media(target: PodcastItem): MediaItem {
+                    val localUri = viewModel.downloads.localAudioUri(target.id)
+                    return buildPodcastMediaItem(target, localUri ?: target.audio)
+                }
+                val media = media(ep)
+                if (playNext) {
+                    val insertAt = if (controller.mediaItemCount == 0) 0
+                    else (controller.currentMediaItemIndex + 1).coerceIn(0, controller.mediaItemCount)
+                    controller.addMediaItem(insertAt, media)
+                    if (controller.mediaItemCount == 1) controller.prepare()
+                    queueRefresh++
+                    snackbar.showLocalizedSnackbar("已设为下一集播放")
+                    return@launch
+                }
+                if (enqueue) {
+                    controller.addMediaItem(media)
+                    if (controller.mediaItemCount == 1) controller.prepare()
+                    queueRefresh++
+                    snackbar.showLocalizedSnackbar("已加入待播列表")
+                    return@launch
+                }
+                val resume = startAtMs ?: kotlinx.coroutines.withTimeout(30000) {
+                    progress.resume(ep.id, api, signedIn)
+                }
+                if (request != playbackRequest) return@launch
+                current = ep
+                val contextualQueue = if (queueItems.none { it.id == ep.id } && ep.showId.isNotBlank()) {
+                    try {
+                        if (ep.showId.startsWith("rss_")) {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                viewModel.localStore.episodesForRssShow(ep.showId)
+                            }
+                        } else if (isAppleCatalogId(ep.showId)) {
+                            api.episodes(ep.showId).items
+                        } else emptyList()
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                } else queueItems
+                if (request != playbackRequest) return@launch
+                val playbackQueue = buildPlaybackQueue(ep, contextualQueue)
+                val currentIndex = playbackQueue.indexOfFirst { it.id == ep.id }.coerceAtLeast(0)
+                controller.setMediaItems(playbackQueue.map(::media), currentIndex, resume)
+                controller.prepare()
+                val showCfg = ep.showId.takeIf(String::isNotBlank)?.let(viewModel.localStore::showSettings)
+                val effective = resolveEffectiveAudioConfig(playbackSettings.globalAudioConfig, showCfg)
+                controller.setPlaybackSpeed(effective.speed)
+                PlaybackService.active?.applyAudioPreferences()
+                controller.play()
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException && e !is kotlinx.coroutines.TimeoutCancellationException) throw e
+                if (!queueOnly && request == playbackRequest) pendingPlayback = null
+                if (queueOnly || request == playbackRequest) {
+                    snackbar.showLocalizedSnackbar(
+                        if (e is kotlinx.coroutines.TimeoutCancellationException) "音频加载超时，请重试"
+                        else e.message ?: "无法播放"
+                    )
+                }
+            } finally {
+                if (!queueOnly && request == playbackRequest) pendingPlayback = null
+            }
+        }
+    }
     val effectiveDarkForSystemBars = systemBarDarkOverride ?: colors.isDark
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     CastflowSystemBars(
@@ -499,6 +637,59 @@ class MainActivity : ComponentActivity() {
                 return Offset.Zero
             }
         } }
+        val currentShowSettings = remember(detail?.id, localRevision) {
+            detail?.let { viewModel.localStore.showSettings(it.id) }
+        }
+        val activeEpisodeFilter = episodeFilterOverride ?: currentShowSettings?.episodeFilter ?: EpisodeFilterMode.ALL
+        val activeEpisodeSort = episodeSortOverride ?: currentShowSettings?.episodeSort ?: EpisodeSortOrder.NEWEST
+        val displayedRows = remember(
+            pageRows,
+            detail?.id,
+            tab,
+            section,
+            activeEpisodeFilter,
+            activeEpisodeSort,
+            episodeSearchQuery,
+            progressMap,
+            downloadedIds,
+            allSavedIds,
+            selectedLibraryTag,
+            localSnapshot.showFilterMode,
+            localSnapshot.showSortOrder,
+            downloadFilter,
+            downloadEntries
+        ) {
+            when {
+                detail != null -> filterAndSortEpisodes(
+                    episodes = pageRows,
+                    filter = activeEpisodeFilter,
+                    sort = activeEpisodeSort,
+                    searchQuery = episodeSearchQuery,
+                    progressById = progressMap,
+                    downloadedIds = downloadedIds,
+                    savedIds = allSavedIds
+                )
+                tab == "资料库" && section == "节目" -> filterAndSortShows(
+                    shows = pageRows,
+                    filter = localSnapshot.showFilterMode,
+                    sort = localSnapshot.showSortOrder,
+                    selectedTag = selectedLibraryTag,
+                    tagsByShowId = tagsByShowId,
+                    unplayedCountByShowId = unplayedCountByShowId,
+                    latestEpisodeMsByShowId = latestEpisodeMsByShowId
+                )
+                tab == "资料库" && section == "下载" -> pageRows.filter { ep ->
+                    val entry = downloadEntries[ep.id]
+                    when (downloadFilter) {
+                        DownloadFilterMode.ALL -> true
+                        DownloadFilterMode.ACTIVE -> entry?.active == true
+                        DownloadFilterMode.COMPLETED -> entry?.completed == true
+                        DownloadFilterMode.FAILED -> entry?.retryable == true
+                    }
+                }
+                else -> pageRows
+            }
+        }
         LazyColumn(Modifier.fillMaxSize().graphicsLayer {
             val progress = pageMotion.value
             alpha = .86f + .14f * progress
@@ -526,20 +717,236 @@ class MainActivity : ComponentActivity() {
                     Spacer(Modifier.height(if (showSearchCategories) 106.dp else 50.dp))
                 }
             }
-            if (detail != null) item { val show = detail ?: return@item; Column(verticalArrangement = Arrangement.spacedBy(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                AsyncImage(show.artwork, show.title, Modifier.fillMaxWidth(.72f).aspectRatio(1f).clip(RoundedCornerShape(18.dp)))
-                androidx.compose.material3.Text(show.title, fontSize = 26.sp, fontWeight = FontWeight.Bold, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-                androidx.compose.material3.Text(show.author, fontSize = 20.sp, color = secondaryInk)
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    SoftIconButton(onClick = { viewModel.togglePin(show) }) { LocalizedIcon(if(libraryPreferences.pins().any { it.id == show.id }) Icons.Rounded.PushPin else Icons.Rounded.Add, "置顶") }
-                    SoftFilledButton(onClick = { pageRows.firstOrNull()?.let { play(it, queueItems = pageRows) } }, enabled = pageRows.isNotEmpty() && pageRows.first().type == "podcast-episodes", modifier = Modifier.weight(1f).height(52.dp), colors = ButtonDefaults.buttonColors(containerColor = ink, contentColor = bg)) { LocalizedIcon(Icons.Rounded.PlayArrow, null); LocalizedText("播放最新单集", fontSize = 17.sp) }
-                    SoftIconButton(onClick = { update(show, true) }) { LocalizedIcon(Icons.Rounded.AddCircleOutline, "关注节目") }
+            if (searchRoot != null && looksLikeFeedUrl(query)) {
+                item(key = "rss-url-banner") {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(colors.accentContainer)
+                            .glassTap {
+                                rssSheetInitialUrl = query.trim()
+                                viewModel.previewRssUrl(query.trim())
+                            }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        LocalizedIcon(Icons.Rounded.RssFeed, null, Modifier.size(22.dp), tint = colors.accent)
+                        Column(Modifier.weight(1f)) {
+                            LocalizedText("订阅此 RSS 源", color = colors.accent, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                            androidx.compose.material3.Text(
+                                query.trim(),
+                                color = colors.secondaryText,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        LocalizedIcon(Icons.Rounded.ChevronRight, null, tint = colors.accent)
+                    }
                 }
-                var expanded by remember(show.id) { mutableStateOf(false) }
-                androidx.compose.material3.Text(remember(show.description) { android.text.Html.fromHtml(show.description, 0).toString() }, color = secondaryInk, maxLines = if(expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth().glassTap { expanded = !expanded })
-                Row { SoftTextButton(onClick = { update(show, false) }) { LocalizedText("取消关注", color = ink) }; SoftTextButton(onClick = { expanded = !expanded }) { LocalizedText(if(expanded) "收起简介" else "更多", color = ink) } }
-                LocalizedText("单集", Modifier.align(Alignment.Start), fontSize = 24.sp, fontWeight = FontWeight.Bold)
-            } }
+            }
+            if (detail != null) item(key = "show-detail-header") {
+                val show = detail ?: return@item
+                val isPinned = remember(effectiveLayoutRevision, show.id) {
+                    libraryPreferences.pins().any { it.id == show.id }
+                }
+                val isFollowed = remember(localRevision, appleFollowedIds, show.id) {
+                    viewModel.isShowFollowed(show.id)
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    AsyncImage(show.artwork, show.title, Modifier.fillMaxWidth(.68f).aspectRatio(1f).clip(RoundedCornerShape(18.dp)))
+                    androidx.compose.material3.Text(show.title, fontSize = 26.sp, fontWeight = FontWeight.Bold, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                    if (show.author.isNotBlank()) {
+                        androidx.compose.material3.Text(show.author, fontSize = 18.sp, color = secondaryInk)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SoftIconButton(onClick = { viewModel.togglePin(show) }) {
+                            LocalizedIcon(
+                                if (isPinned) Icons.Rounded.PushPin else Icons.Rounded.Add,
+                                if (isPinned) "取消置顶" else "置顶",
+                                tint = ink
+                            )
+                        }
+                        SoftFilledButton(
+                            onClick = { displayedRows.firstOrNull()?.let { play(it, queueItems = displayedRows) } },
+                            enabled = displayedRows.isNotEmpty() && displayedRows.first().type == "podcast-episodes",
+                            modifier = Modifier.weight(1f).height(50.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = ink, contentColor = bg)
+                        ) {
+                            LocalizedIcon(Icons.Rounded.PlayArrow, null)
+                            LocalizedText("播放最新单集", fontSize = 16.sp)
+                        }
+                        SoftIconButton(onClick = { viewModel.toggleFollowShow(show) }) {
+                            LocalizedIcon(
+                                if (isFollowed) Icons.Rounded.CheckCircle else Icons.Rounded.AddCircleOutline,
+                                if (isFollowed) "已关注" else "关注节目",
+                                tint = ink
+                            )
+                        }
+                        SoftIconButton(onClick = { showSettingsTarget = show }) {
+                            LocalizedIcon(Icons.Rounded.Tune, "节目设置", tint = ink)
+                        }
+                    }
+                    if (show.description.isNotBlank()) {
+                        var expanded by remember(show.id) { mutableStateOf(false) }
+                        androidx.compose.material3.Text(
+                            remember(show.description) { android.text.Html.fromHtml(show.description, 0).toString().trim() },
+                            color = secondaryInk,
+                            maxLines = if (expanded) Int.MAX_VALUE else 3,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.fillMaxWidth().glassTap { expanded = !expanded }
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            SoftTextButton(onClick = { expanded = !expanded }) {
+                                LocalizedText(if (expanded) "收起简介" else "更多", color = ink)
+                            }
+                            if (show.id.startsWith("rss_")) {
+                                SoftTextButton(onClick = { viewModel.refreshRssShow(show.id) }, enabled = !refreshingRss) {
+                                    LocalizedText(if (refreshingRss) "正在刷新" else "刷新订阅源", color = ink)
+                                }
+                            }
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        LocalizedText("单集", Modifier.weight(1f), fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        SoftIconButton(onClick = { showEpisodeSearch = !showEpisodeSearch }, modifier = Modifier.size(40.dp)) {
+                            LocalizedIcon(Icons.Rounded.Search, "搜索单集", tint = ink)
+                        }
+                        SoftTextButton(onClick = {
+                            val nextSort = EpisodeSortOrder.entries[(activeEpisodeSort.ordinal + 1) % EpisodeSortOrder.entries.size]
+                            episodeSortOverride = nextSort
+                            viewModel.localStore.updateShowSettings(show.id) { it.copy(episodeSort = nextSort) }
+                        }) {
+                            LocalizedText(activeEpisodeSort.labelKey, color = ink, fontSize = 13.sp)
+                        }
+                    }
+                    if (showEpisodeSearch) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(42.dp)
+                                .clip(RoundedCornerShape(21.dp))
+                                .background(ink.copy(alpha = .09f))
+                                .padding(horizontal = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            BasicTextField(
+                                value = episodeSearchQuery,
+                                onValueChange = { episodeSearchQuery = it },
+                                modifier = Modifier.weight(1f),
+                                singleLine = true,
+                                textStyle = TextStyle(color = ink, fontSize = 14.sp),
+                                cursorBrush = SolidColor(ink),
+                                decorationBox = { inner ->
+                                    if (episodeSearchQuery.isEmpty()) LocalizedText("筛选本节目单集", color = secondaryInk, fontSize = 14.sp)
+                                    inner()
+                                }
+                            )
+                            if (episodeSearchQuery.isNotEmpty()) {
+                                SoftIconButton(onClick = { episodeSearchQuery = "" }, modifier = Modifier.size(30.dp)) {
+                                    LocalizedIcon(Icons.Rounded.Close, "清除搜索", Modifier.size(16.dp), tint = secondaryInk)
+                                }
+                            }
+                        }
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        EpisodeFilterMode.entries.forEach { mode ->
+                            SoftFilterPill(
+                                label = mode.labelKey,
+                                selected = activeEpisodeFilter == mode,
+                                inkOverride = if (usesArtworkPage) ink else null
+                            ) {
+                                episodeFilterOverride = mode
+                                viewModel.localStore.updateShowSettings(show.id) { it.copy(episodeFilter = mode) }
+                            }
+                        }
+                    }
+                }
+            }
+            if (tab == "资料库" && section == "节目" && detail == null) {
+                item(key = "library-shows-controls") {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            ShowFilterMode.entries.forEach { mode ->
+                                SoftFilterPill(label = mode.labelKey, selected = localSnapshot.showFilterMode == mode) {
+                                    viewModel.localStore.updateShowListPreferences(localSnapshot.showSortOrder, mode)
+                                }
+                            }
+                            SoftFilterPill(
+                                label = localSnapshot.showSortOrder.labelKey,
+                                selected = localSnapshot.showSortOrder != ShowSortOrder.RECENT_ADDED
+                            ) {
+                                val next = ShowSortOrder.entries[(localSnapshot.showSortOrder.ordinal + 1) % ShowSortOrder.entries.size]
+                                viewModel.localStore.updateShowListPreferences(next, localSnapshot.showFilterMode)
+                            }
+                        }
+                        if (allTags.isNotEmpty()) {
+                            Row(
+                                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                SoftFilterPill(label = "全部分组", selected = selectedLibraryTag.isBlank()) {
+                                    selectedLibraryTag = ""
+                                }
+                                allTags.forEach { tag ->
+                                    SoftFilterPill(label = tag, selected = selectedLibraryTag == tag, localize = false) {
+                                        selectedLibraryTag = if (selectedLibraryTag == tag) "" else tag
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (tab == "资料库" && section == "下载" && detail == null) {
+                item(key = "downloads-header-controls") {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(colors.muted)
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                LocalizedText("本机离线存储", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                androidx.compose.material3.Text(
+                                    Formatter.formatShortFileSize(context, downloadStorageBytes),
+                                    color = colors.secondaryText,
+                                    fontSize = 13.sp
+                                )
+                            }
+                            SoftTextButton(onClick = viewModel::clearPlayedDownloads) {
+                                LocalizedText("清理已播", fontSize = 13.sp)
+                            }
+                            if (pageRows.isNotEmpty()) {
+                                SoftTextButton(onClick = viewModel::clearAllDownloads) {
+                                    LocalizedText("清空", color = colors.error, fontSize = 13.sp)
+                                }
+                            }
+                        }
+                        Row(
+                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            DownloadFilterMode.entries.forEach { mode ->
+                                SoftFilterPill(label = mode.labelKey, selected = downloadFilter == mode) {
+                                    downloadFilter = mode
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if (tab == "排行榜" && detail == null) item {
                 SoftSegmentedControl(
                     labels = listOf("节目", "单集", "订阅节目"),
@@ -552,12 +959,54 @@ class MainActivity : ComponentActivity() {
             if (tab == "新发现" && detail == null && pageShelves.isEmpty()) item { LocalizedText("编辑精选", fontSize = 22.sp, fontWeight = FontWeight.Bold) }
             if (pageLoading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
             pageError?.let { message -> item { LocalizedText(message, color = MaterialTheme.colorScheme.error); SoftTextButton(onClick = viewModel::refresh) { LocalizedText("重试") } } }
-            if (!pageLoading && pageRows.isEmpty() && pageShelves.isEmpty() && pageError == null && !(tab == "搜索" && submittedQuery.isBlank() && pageCategories.isNotEmpty())) item { Column(Modifier.fillMaxWidth().padding(vertical = 40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                LocalizedIcon(Icons.Rounded.Headphones, null, Modifier.size(54.dp), tint = colors.secondaryText)
-                LocalizedText(when { tab == "资料库" && section != "下载" && !signedIn -> "登录后查看你的 Apple 播客资料库"; tab == "搜索" -> "搜索你感兴趣的声音"; else -> "这里暂时没有内容" }, Modifier.padding(top = 16.dp))
-                if (!signedIn && tab == "资料库" && section != "下载") SoftFilledButton(onClick = { auth = true }) { LocalizedText("登录") }
-            } }
+            if (!pageLoading && displayedRows.isEmpty() && pageShelves.isEmpty() && pageError == null && !(tab == "搜索" && submittedQuery.isBlank() && pageCategories.isNotEmpty()) && !(tab == "资料库" && section == "概览" && detail == null)) {
+                item {
+                    Column(Modifier.fillMaxWidth().padding(vertical = 36.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        LocalizedIcon(Icons.Rounded.Headphones, null, Modifier.size(54.dp), tint = colors.secondaryText)
+                        LocalizedText(
+                            when {
+                                tab == "资料库" && section != "下载" && !signedIn -> "订阅 RSS 播客，或登录 Apple 播客同步资料库"
+                                tab == "搜索" -> "搜索你感兴趣的声音"
+                                else -> "这里暂时没有内容"
+                            },
+                            color = colors.secondaryText
+                        )
+                        if (tab == "资料库" && section != "下载") {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                if (section != "概览") {
+                                    SoftFilledButton(onClick = { rssSheetInitialUrl = "" }) { LocalizedText("订阅 RSS") }
+                                }
+                                if (!signedIn) {
+                                    SoftTextButton(onClick = { auth = true }) { LocalizedText("登录") }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if(tab == "搜索" && submittedQuery.isBlank() && browseCategory == null && detail == null) {
+                if (localSnapshot.searchHistory.isNotEmpty()) {
+                    item(key = "search-history") {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                LocalizedText("最近搜索", Modifier.weight(1f), fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                                SoftTextButton(onClick = { viewModel.localStore.clearSearchHistory() }) {
+                                    LocalizedText("清除", fontSize = 13.sp, color = colors.secondaryText)
+                                }
+                            }
+                            Row(
+                                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                localSnapshot.searchHistory.forEach { term ->
+                                    SoftFilterPill(label = term, selected = false, localize = false) {
+                                        viewModel.submitSearch(term)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 item { LocalizedText("浏览分类",fontSize = 24.sp,fontWeight = FontWeight.Bold) }
                 items(pageCategories.chunked(2)) { group -> Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     group.forEach { category -> Box(Modifier.weight(1f).height(90.dp).clip(RoundedCornerShape(16.dp)).background(Color(category.color)).glassTap { viewModel.openCategory(category) }) {
@@ -589,42 +1038,146 @@ class MainActivity : ComponentActivity() {
                     }
                 } }
             } else if(tab == "资料库" && section == "概览" && detail == null) {
-                item { LibraryHubHeader(libraryPreferences, effectiveLayoutRevision, viewModel::selectSection, viewModel::openDetail) }
-                items(pageRows.chunked(2)) { group -> LibraryGridRow(group, viewModel::openDetail) }
-            } else items(pageRows, key = { it.type + it.id }, contentType = { it.type }) { item ->
-                Column(Modifier.animateItem(fadeInSpec = tween(180),fadeOutSpec = tween(120),placementSpec = tween(240))) { Row(Modifier.fillMaxWidth().glassTap { if (item.type == "podcasts") viewModel.openDetail(item) else episodeInfo = item }.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Artwork(item, 70)
-                    Column(Modifier.weight(1f).padding(horizontal = 14.dp)) { androidx.compose.material3.Text(item.title, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis); androidx.compose.material3.Text(item.author, fontSize = 13.sp, color = secondaryInk, maxLines = 1) }
-                    if (item.type != "podcasts") SoftIconButton(onClick = { play(item, queueItems = if(detail != null) pageRows else emptyList()) }) { LocalizedIcon(Icons.Rounded.PlayCircle, "播放", tint = if(detail != null) ink else MaterialTheme.colorScheme.primary) }
-                    if(item.type != "podcasts") Box {
-                        var actions by remember(item.id) { mutableStateOf(false) }
-                        var actionsAnchor by remember(item.id) { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
-                        SoftIconButton(
-                            onClick = { actions = true },
-                            modifier = Modifier.onGloballyPositioned { actionsAnchor = it.boundsInWindow() }
-                        ) { LocalizedIcon(Icons.Rounded.MoreVert, "单集操作", tint = ink) }
-                        if (actions) {
-                            actionsAnchor?.let { anchor ->
-                                GlassMenu(
-                                    anchorBounds = anchor,
-                                    actions = listOf(
-                                        GlassMenuAction("保存单集", Icons.Rounded.BookmarkAdd) { update(item, true) },
-                                        GlassMenuAction("稍后播放", Icons.AutoMirrored.Rounded.PlaylistAdd) { play(item, true) },
-                                        GlassMenuAction(
-                                            if (tab == "资料库" && section == "下载") "删除下载" else "下载",
-                                            if (tab == "资料库" && section == "下载") Icons.Rounded.Delete else Icons.Rounded.Download,
-                                            dividerAfter = true
-                                        ) { viewModel.download(item) },
-                                        GlassMenuAction("取消保存", Icons.Rounded.BookmarkRemove) { update(item, false) }
-                                    ),
-                                    onDismiss = { actions = false }
-                                )
+                item {
+                    LibraryHubHeader(
+                        preferences = libraryPreferences,
+                        revision = effectiveLayoutRevision,
+                        rssCount = localSnapshot.rssSubscriptions.size,
+                        refreshingRss = refreshingRss,
+                        onCategory = viewModel::selectSection,
+                        onShow = viewModel::openDetail,
+                        onSubscribeRss = { rssSheetInitialUrl = "" },
+                        onManageOpml = { opmlSheet = true },
+                        onRefreshRss = viewModel::refreshAllRssSubscriptions
+                    )
+                }
+                if (pageRows.isEmpty() && !pageLoading) {
+                    item {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(colors.muted)
+                                .padding(20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            LocalizedText("订阅 RSS 播客，或登录 Apple 播客同步资料库", color = colors.secondaryText, fontSize = 14.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                SoftFilledButton(onClick = { rssSheetInitialUrl = "" }) { LocalizedText("订阅 RSS 播客") }
+                                if (!signedIn) SoftTextButton(onClick = { auth = true }) { LocalizedText("登录") }
                             }
                         }
                     }
+                } else {
+                    items(pageRows.chunked(2)) { group ->
+                        LibraryGridRow(group, tagsByShowId, unplayedCountByShowId, viewModel::openDetail)
+                    }
                 }
-                if(tab == "资料库" && section == "下载") DownloadStatus(viewModel, item)
-                HorizontalDivider(color = colors.divider) }
+            } else if(tab == "资料库" && section == "节目" && detail == null) {
+                items(displayedRows.chunked(2)) { group ->
+                    LibraryGridRow(group, tagsByShowId, unplayedCountByShowId, viewModel::openDetail)
+                }
+            } else items(displayedRows, key = { it.type + it.id }, contentType = { it.type }) { item ->
+                val epProgress = progressMap[item.id]
+                val isPlayed = epProgress?.completed == true
+                val isDownloaded = item.id in downloadedIds
+                val isSaved = item.id in allSavedIds
+                val playFraction = episodePlaybackFraction(item.duration, epProgress)
+                Column(Modifier.animateItem(fadeInSpec = tween(180),fadeOutSpec = tween(120),placementSpec = tween(240))) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .glassTap { if (item.type == "podcasts") viewModel.openDetail(item) else episodeInfo = item }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Artwork(item, 70)
+                        Column(Modifier.weight(1f).padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            androidx.compose.material3.Text(
+                                item.title,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                color = if (isPlayed) secondaryInk else ink
+                            )
+                            val metaLine = buildList {
+                                if (item.author.isNotBlank()) add(item.author)
+                                if (item.type != "podcasts") {
+                                    formatEpisodeDate(item.pubDateMs).takeIf(String::isNotBlank)?.let(::add)
+                                    formatDurationShort(item.duration).takeIf(String::isNotBlank)?.let(::add)
+                                    if (isDownloaded) add(localizedString("已下载"))
+                                    if (isPlayed) add(localizedString("已播放"))
+                                }
+                            }.joinToString(" · ")
+                            androidx.compose.material3.Text(
+                                metaLine,
+                                fontSize = 12.sp,
+                                color = secondaryInk,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (item.type != "podcasts" && playFraction > 0.01f && !isPlayed) {
+                                Box(
+                                    Modifier
+                                        .padding(top = 4.dp)
+                                        .fillMaxWidth(.65f)
+                                        .height(3.dp)
+                                        .clip(RoundedCornerShape(2.dp))
+                                        .background(ink.copy(alpha = .14f))
+                                ) {
+                                    Box(
+                                        Modifier
+                                            .fillMaxHeight()
+                                            .fillMaxWidth(playFraction)
+                                            .background(if (detail != null) ink else colors.accent)
+                                    )
+                                }
+                            }
+                        }
+                        if (item.type != "podcasts") SoftIconButton(onClick = { play(item, queueItems = if(detail != null) displayedRows else emptyList()) }) {
+                            LocalizedIcon(
+                                if (isPlayed) Icons.Rounded.CheckCircle else Icons.Rounded.PlayCircle,
+                                "播放",
+                                tint = if (isPlayed) secondaryInk else if (detail != null) ink else MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        if(item.type != "podcasts") Box {
+                            var actions by remember(item.id) { mutableStateOf(false) }
+                            var actionsAnchor by remember(item.id) { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
+                            SoftIconButton(
+                                onClick = { actions = true },
+                                modifier = Modifier.onGloballyPositioned { actionsAnchor = it.boundsInWindow() }
+                            ) { LocalizedIcon(Icons.Rounded.MoreVert, "单集操作", tint = ink) }
+                            if (actions) {
+                                actionsAnchor?.let { anchor ->
+                                    GlassMenu(
+                                        anchorBounds = anchor,
+                                        actions = listOf(
+                                            GlassMenuAction("插播下一集", Icons.Rounded.QueuePlayNext) { play(item, playNext = true) },
+                                            GlassMenuAction("稍后播放", Icons.AutoMirrored.Rounded.PlaylistAdd, dividerAfter = true) { play(item, enqueue = true) },
+                                            GlassMenuAction(
+                                                if (isSaved) "取消保存" else "保存单集",
+                                                if (isSaved) Icons.Rounded.BookmarkRemove else Icons.Rounded.BookmarkAdd
+                                            ) { viewModel.toggleSaveEpisode(item) },
+                                            GlassMenuAction(
+                                                if (isDownloaded || (tab == "资料库" && section == "下载")) "删除下载" else "下载",
+                                                if (isDownloaded || (tab == "资料库" && section == "下载")) Icons.Rounded.Delete else Icons.Rounded.Download
+                                            ) { viewModel.download(item) },
+                                            GlassMenuAction(
+                                                if (isPlayed) "标为未播放" else "标为已播放",
+                                                if (isPlayed) Icons.Rounded.RadioButtonUnchecked else Icons.Rounded.CheckCircle
+                                            ) { viewModel.markEpisodePlayed(item, !isPlayed) }
+                                        ),
+                                        onDismiss = { actions = false }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if(tab == "资料库" && section == "下载") DownloadStatus(viewModel, item)
+                    HorizontalDivider(color = colors.divider)
+                }
             }
             if (pageHasMore) item { SoftTextButton(enabled = !pageLoading, onClick = viewModel::loadMore) { LocalizedText("加载更多") } }
         }
@@ -638,7 +1191,14 @@ class MainActivity : ComponentActivity() {
             GlassSearchField(
                 query = query,
                 onQueryChange = viewModel::updateQuery,
-                onSearch = viewModel::submitSearch,
+                onSearch = {
+                    if (looksLikeFeedUrl(query)) {
+                        rssSheetInitialUrl = query.trim()
+                        viewModel.previewRssUrl(query.trim())
+                    } else {
+                        viewModel.submitSearch()
+                    }
+                },
                 expandedTop = searchExpandedTop,
                 compactTop = searchCompactTop,
                 compactProgress = searchMorph,
@@ -686,7 +1246,9 @@ class MainActivity : ComponentActivity() {
                         onEditPins = { editor = "编辑置顶项" },
                         onEditCategories = { editor = "编辑类别" },
                         onSettings = { appSettings = true },
-                        onAccount = { auth = true }
+                        onAccount = { auth = true },
+                        onSubscribeRss = { rssSheetInitialUrl = "" },
+                        onManageOpml = { opmlSheet = true }
                     ),
                     onDismiss = { menu = false }
                 )
@@ -734,12 +1296,24 @@ class MainActivity : ComponentActivity() {
             onCoverBounds = { if (!fullPlayer) miniPlayerCoverBounds = it }
         )
     }
-    episodeInfo?.let { item -> EpisodeDetails(item, api, { episodeInfo = null }, { play(it, queueItems = if(detail != null) pageRows else emptyList()) }, { update(it,true) }, { play(it,true) }, { viewModel.download(it) }, { ep, complete ->
-        if(!signedIn) auth = true else scope.launch {
-            try { api.savePosition(ep.id, if(complete) ep.duration.coerceAtLeast(0) else 0, complete, java.time.Instant.now().toString()); snackbar.showLocalizedSnackbar("播放状态已更新"); viewModel.refresh() }
-            catch(e: Exception) { snackbar.showLocalizedSnackbar(e.message ?: "更新失败") }
-        }
-    }) }
+    episodeInfo?.let { item ->
+        EpisodeDetails(
+            initial = item,
+            api = api,
+            chapterRepository = viewModel.chapters,
+            isSaved = item.id in allSavedIds,
+            isDownloaded = item.id in downloadedIds,
+            isPlayed = item.id in playedIds,
+            onDismiss = { episodeInfo = null },
+            onPlay = { play(it, queueItems = if (detail != null) pageRows else emptyList()) },
+            onPlayAt = { ep, posMs -> play(ep, startAtMs = posMs, queueItems = if (detail != null) pageRows else emptyList()) },
+            onPlayNext = { play(it, playNext = true) },
+            onSave = { viewModel.toggleSaveEpisode(it) },
+            onQueue = { play(it, enqueue = true) },
+            onDownload = { viewModel.download(it) },
+            onMark = { ep, complete -> viewModel.markEpisodePlayed(ep, complete) }
+        )
+    }
     editor?.let { action -> LibraryEditor(libraryPreferences, action == "编辑置顶项", { editor = null }) { layoutRevision++; editor = null } }
     AnimatedVisibility(
         appSettings,
@@ -752,6 +1326,9 @@ class MainActivity : ComponentActivity() {
             region = api.storefront,
             signedIn = signedIn,
             preferences = libraryPreferences,
+            playbackPreferences = viewModel.playbackPreferences,
+            rssSubscriptionCount = localSnapshot.rssSubscriptions.size,
+            downloadStorageBytes = downloadStorageBytes,
             player = player,
             subtitles = viewModel.subtitles,
             autoCheckUpdatesEnabled = autoCheckUpdates,
@@ -760,6 +1337,18 @@ class MainActivity : ComponentActivity() {
                 appUpdater.autoCheckUpdatesEnabled = it
             },
             onDismiss = { appSettings = false },
+            onSubscribeRss = {
+                appSettings = false
+                rssSheetInitialUrl = ""
+            },
+            onManageOpml = {
+                appSettings = false
+                opmlSheet = true
+            },
+            onRefreshAllRss = {
+                appSettings = false
+                viewModel.refreshAllRssSubscriptions()
+            },
             onManageDownloads = {
                 appSettings = false
                 viewModel.selectTab("资料库")
@@ -782,37 +1371,129 @@ class MainActivity : ComponentActivity() {
             auth = false
         }
     }) }
-    if(fullPlayer) (pendingPlayback ?: current)?.let { displayed -> FullPlayer(displayed, playing, playbackLoading, player, viewModel.subtitles,
-        expandProgress = playerExpandProgress,
-        sourceBounds = miniPlayerBounds,
-        sourceCoverBounds = miniPlayerCoverBounds,
-        onDismiss = {
-            fullPlayer = false
-            playerExpandProgress.floatValue = 0f
-        },
-        onToggle = { player?.run { if(playWhenReady) pause() else { if(playbackState == androidx.media3.common.Player.STATE_IDLE) prepare(); play() } } },
-        onNext = { player?.seekToNextMediaItem() },
-        onSeek = { player?.seekTo(it) }, onSpeed = { player?.setPlaybackSpeed(it) },
-        onQueue = { closeFullPlayer { queue = true } },
-        onSave = {
-            if (!signedIn) closeFullPlayer { update(displayed, true) }
-            else update(displayed, true)
-        },
-        onSleep = { PlaybackService.active?.setSleep(it) },
-        onStatusCoverage = { playerCoversBars.value = it }
-    ) }
-    if (queue) SoftSheet(onDismissRequest = { queue = false }) {
+    if(fullPlayer) (pendingPlayback ?: current)?.let { displayed ->
+        FullPlayer(
+            item = displayed,
+            playing = playing,
+            loading = playbackLoading,
+            player = player,
+            subtitles = viewModel.subtitles,
+            chapterRepository = viewModel.chapters,
+            playbackPreferences = viewModel.playbackPreferences,
+            localStore = viewModel.localStore,
+            isSaved = displayed.id in allSavedIds,
+            isDownloaded = displayed.id in downloadedIds,
+            expandProgress = playerExpandProgress,
+            sourceBounds = miniPlayerBounds,
+            sourceCoverBounds = miniPlayerCoverBounds,
+            onDismiss = {
+                fullPlayer = false
+                playerExpandProgress.floatValue = 0f
+            },
+            onToggle = { player?.run { if(playWhenReady) pause() else { if(playbackState == androidx.media3.common.Player.STATE_IDLE) prepare(); play() } } },
+            onNext = { player?.seekToNextMediaItem() },
+            onSeek = { player?.seekTo(it) },
+            onSpeed = { player?.setPlaybackSpeed(it); PlaybackService.active?.setTemporarySpeed(it) },
+            onQueue = { closeFullPlayer { queue = true } },
+            onSave = { viewModel.toggleSaveEpisode(displayed) },
+            onDownload = { viewModel.download(displayed) },
+            onEpisodeInfo = { closeFullPlayer { episodeInfo = displayed } },
+            onSleep = { PlaybackService.active?.setSleep(it) },
+            onExtendSleep = { PlaybackService.active?.extendSleep(it) },
+            onSleepEndOfEpisode = { PlaybackService.active?.setSleepEndOfEpisode() },
+            onStatusCoverage = { playerCoversBars.value = it }
+        )
+    }
+    if (queue) {
         val controller = player
-        val entries = remember(queueRefresh, controller?.mediaItemCount) { (0 until (controller?.mediaItemCount ?: 0)).map { controller!!.getMediaItemAt(it) } }
-        LazyColumn(Modifier.fillMaxWidth().navigationBarsPadding().padding(22.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            item { LocalizedText("待播列表", fontSize = 26.sp, fontWeight = FontWeight.Bold) }
-            items(entries.size) { index -> Row(verticalAlignment = Alignment.CenterVertically) {
-                LocalizedText(entries[index].mediaMetadata.title?.toString() ?: "单集", Modifier.weight(1f).glassTap { controller?.seekToDefaultPosition(index); controller?.play(); queue = false }, maxLines = 2)
-                SoftIconButton(onClick = { controller?.moveMediaItem(index,index-1); queueRefresh++ }, enabled = index > 0) { LocalizedIcon(Icons.Rounded.ArrowUpward, "上移") }
-                SoftIconButton(onClick = { controller?.removeMediaItem(index); queueRefresh++ }) { LocalizedIcon(Icons.Rounded.Close, "移除") }
-            } }
-            if (entries.isEmpty()) item { LocalizedText("尚无待播单集") }
+        val entries = remember(queueRefresh, controller?.mediaItemCount) {
+            (0 until (controller?.mediaItemCount ?: 0)).map { controller!!.getMediaItemAt(it) }
         }
+        EnhancedQueueSheet(
+            entries = entries,
+            currentIndex = controller?.currentMediaItemIndex?.coerceAtLeast(0) ?: 0,
+            currentPositionMs = controller?.currentPosition?.coerceAtLeast(0L) ?: 0L,
+            speed = activeSpeed,
+            playedIds = playedIds,
+            onSelectIndex = { index ->
+                controller?.seekToDefaultPosition(index)
+                controller?.play()
+            },
+            onMove = { from, to ->
+                if (to in entries.indices) {
+                    controller?.moveMediaItem(from, to)
+                    queueRefresh++
+                }
+            },
+            onRemove = { index ->
+                controller?.removeMediaItem(index)
+                queueRefresh++
+            },
+            onRemovePlayed = {
+                if (controller != null) {
+                    for (i in (controller.mediaItemCount - 1) downTo 0) {
+                        val id = controller.getMediaItemAt(i).mediaId
+                        if (id in playedIds && i != controller.currentMediaItemIndex) {
+                            controller.removeMediaItem(i)
+                        }
+                    }
+                    queueRefresh++
+                }
+            },
+            onClearAll = {
+                controller?.clearMediaItems()
+                queueRefresh++
+                queue = false
+            },
+            onDismiss = { queue = false }
+        )
+    }
+    rssSheetInitialUrl?.let { initialUrl ->
+        SubscribeRssSheet(
+            initialUrl = initialUrl,
+            existingTags = allTags,
+            previewState = rssPreview,
+            onPreview = viewModel::previewRssUrl,
+            onSubscribe = viewModel::subscribeRssPreview,
+            onDismiss = {
+                viewModel.clearRssPreview()
+                rssSheetInitialUrl = null
+            }
+        )
+    }
+    if (opmlSheet) {
+        val subscribedUrls = remember(localRevision) {
+            localSnapshot.rssSubscriptions.map { RssFeedParser.canonicalFeedUrl(it.feedUrl) }.toSet()
+        }
+        OpmlImportSheet(
+            state = opmlImport,
+            subscribedUrls = subscribedUrls,
+            onPickFile = { opmlOpenLauncher.launch(arrayOf("*/*")) },
+            onExportOpml = { opmlExportLauncher.launch("castflow-subscriptions.opml") },
+            onImportSelected = viewModel::importOpmlEntries,
+            onDismiss = {
+                viewModel.clearOpmlImport()
+                opmlSheet = false
+            }
+        )
+    }
+    showSettingsTarget?.let { targetShow ->
+        val settings = remember(targetShow.id, localRevision) { viewModel.localStore.showSettings(targetShow.id) }
+        ShowSettingsSheet(
+            show = targetShow,
+            settings = settings,
+            allTags = allTags,
+            onUpdateSettings = { transform ->
+                viewModel.localStore.updateShowSettings(targetShow.id, transform)
+                PlaybackService.active?.applyAudioPreferences()
+            },
+            onRefreshRss = if (targetShow.id.startsWith("rss_")) {
+                { viewModel.refreshRssShow(targetShow.id) }
+            } else null,
+            onMarkAllPlayed = { completed -> viewModel.markAllEpisodesPlayed(pageRows, completed) },
+            onCopiedFeedUrl = { scope.launch { snackbar.showLocalizedSnackbar("已复制链接") } },
+            onDismiss = { showSettingsTarget = null }
+        )
     }
     if (updateDialog) {
         UpdateDialog(
@@ -1115,11 +1796,38 @@ private fun PageHeader(
 @Composable
 private fun DownloadStatus(viewModel: CastflowViewModel, item: PodcastItem) {
     val entries by viewModel.downloadEntries.collectAsStateWithLifecycle()
+    val colors = CastflowTokens.colors
+    val context = LocalContext.current
     entries[item.id]?.let { entry ->
-        LocalizedText(entry.status, color = CastflowTokens.colors.secondaryText, fontSize = 13.sp)
-        if (entry.retryable) {
-            SoftTextButton(onClick = { viewModel.retryDownload(item) }) {
-                LocalizedText("重试下载")
+        Column(Modifier.fillMaxWidth().padding(bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                val sizeInfo = if (entry.totalBytes > 0L && entry.completed) {
+                    " · ${Formatter.formatShortFileSize(context, entry.totalBytes)}"
+                } else ""
+                androidx.compose.material3.Text(
+                    localizedString(entry.status) + sizeInfo,
+                    color = if (entry.retryable) colors.error else colors.secondaryText,
+                    fontSize = 13.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                if (entry.active) {
+                    SoftTextButton(onClick = { viewModel.cancelDownload(item.id) }) {
+                        LocalizedText("取消下载", color = colors.error, fontSize = 13.sp)
+                    }
+                }
+                if (entry.retryable) {
+                    SoftTextButton(onClick = { viewModel.retryDownload(item) }) {
+                        LocalizedText("重试下载", fontSize = 13.sp)
+                    }
+                }
+            }
+            if (entry.active && entry.progressPercent in 0..100) {
+                LinearProgressIndicator(
+                    progress = { entry.progressPercent / 100f },
+                    modifier = Modifier.fillMaxWidth(),
+                    color = colors.accent,
+                    trackColor = colors.accentContainer
+                )
             }
         }
     }

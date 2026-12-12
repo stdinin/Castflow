@@ -20,8 +20,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ImportExport
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.RssFeed
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.HorizontalDivider
@@ -67,13 +69,21 @@ fun primaryMenuActions(
     onEditPins: () -> Unit,
     onEditCategories: () -> Unit,
     onSettings: () -> Unit,
-    onAccount: () -> Unit
-): List<GlassMenuAction> = listOf(
-    GlassMenuAction("编辑置顶项", Icons.Rounded.PushPin) { onEditPins() },
-    GlassMenuAction("编辑类别", Icons.Rounded.Tune, dividerAfter = true) { onEditCategories() },
-    GlassMenuAction("设置", Icons.Rounded.Settings) { onSettings() },
-    GlassMenuAction("账户", Icons.Rounded.Person) { onAccount() }
-)
+    onAccount: () -> Unit,
+    onSubscribeRss: (() -> Unit)? = null,
+    onManageOpml: (() -> Unit)? = null
+): List<GlassMenuAction> = buildList {
+    if (onSubscribeRss != null) {
+        add(GlassMenuAction("订阅 RSS", Icons.Rounded.RssFeed) { onSubscribeRss() })
+    }
+    if (onManageOpml != null) {
+        add(GlassMenuAction("导入/导出 OPML", Icons.Rounded.ImportExport, dividerAfter = true) { onManageOpml() })
+    }
+    add(GlassMenuAction("编辑置顶项", Icons.Rounded.PushPin) { onEditPins() })
+    add(GlassMenuAction("编辑类别", Icons.Rounded.Tune, dividerAfter = true) { onEditCategories() })
+    add(GlassMenuAction("设置", Icons.Rounded.Settings) { onSettings() })
+    add(GlassMenuAction("账户", Icons.Rounded.Person) { onAccount() })
+}
 
 internal fun glassMenuPosition(
     anchor: IntRect,
@@ -112,7 +122,7 @@ fun GlassMenu(
     val density = LocalDensity.current
     val window = LocalWindowInfo.current.containerSize
     val menuWidth = with(density) {
-        (window.width.toDp() * .48f).coerceIn(180.dp, 204.dp)
+        (window.width.toDp() * .56f).coerceIn(204.dp, 238.dp)
     }
     val menuHeight = 10.dp + 52.dp * actions.size + 7.dp * actions.count { it.dividerAfter }
     val marginPx = with(density) { 12.dp.roundToPx() }

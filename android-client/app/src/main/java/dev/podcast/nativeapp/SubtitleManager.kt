@@ -350,7 +350,7 @@ class SubtitleManager(
     }
 
     private suspend fun resolveEpisode(item: PodcastItem): PodcastItem {
-        if (item.audio.isNotBlank() && item.feedUrl.isNotBlank()) return item
+        if ((item.audio.isNotBlank() && item.feedUrl.isNotBlank()) || !isAppleCatalogId(item.id)) return item
         return try {
             mergeEpisodeMetadata(item, api.episode(item.id))
         } catch (error: kotlinx.coroutines.CancellationException) {

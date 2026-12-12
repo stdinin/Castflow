@@ -140,7 +140,7 @@ class PodcastSubtitleRepository(
     }
 
     suspend fun loadNative(item: PodcastItem): EpisodeSubtitle? = withContext(Dispatchers.IO) {
-        val enriched = if (item.feedUrl.isBlank()) runCatching { api.episode(item.id) }.getOrNull()?.let {
+        val enriched = if (item.feedUrl.isBlank() && isAppleCatalogId(item.id)) runCatching { api.episode(item.id) }.getOrNull()?.let {
             mergeEpisodeMetadata(item, it)
         } ?: item else item
         if (enriched.feedUrl.isBlank()) throw NativeTranscriptUnavailable()

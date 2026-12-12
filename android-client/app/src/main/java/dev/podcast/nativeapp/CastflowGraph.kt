@@ -13,6 +13,9 @@ class CastflowGraph private constructor(context: Context) {
     val downloads = Downloads(appContext)
     val progress = ProgressStore(appContext)
     val libraryPreferences = LibraryPreferences(appContext)
+    val playbackPreferences = PlaybackPreferences(appContext)
+    val localStore = LocalPodcastStore(appContext)
+    val chapters = ChapterRepository(localStore)
     val api = Api(::mediaUserToken)
     val subtitles = SubtitleManager(appContext, api)
 

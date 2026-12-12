@@ -30,9 +30,9 @@ class PageDiskCache(context: Context) {
         }
     }
     companion object {
-        private fun item(i: PodcastItem) = JSONObject().put("id",i.id).put("type",i.type).put("title",i.title).put("author",i.author).put("artwork",i.artwork).put("description",i.description.take(12000)).put("duration",i.duration).put("url",i.url).put("showId",i.showId).put("feedUrl",i.feedUrl).put("guid",i.guid)
+        private fun item(i: PodcastItem) = JSONObject().put("id",i.id).put("type",i.type).put("title",i.title).put("author",i.author).put("artwork",i.artwork).put("description",i.description.take(12000)).put("duration",i.duration).put("url",i.url).put("showId",i.showId).put("feedUrl",i.feedUrl).put("guid",i.guid).put("pubDateMs",i.pubDateMs).put("chaptersUrl",i.chaptersUrl).put("fileSizeBytes",i.fileSizeBytes)
         private fun items(values: List<PodcastItem>) = JSONArray().apply { values.forEach { put(item(it)) } }
-        private fun decodeItems(a: JSONArray?): List<PodcastItem> = a?.items()?.map { PodcastItem(it.getString("id"),it.getString("type"),it.optString("title"),it.optString("author"),it.optString("artwork"),"",it.optString("description"),it.optLong("duration"),it.optString("url"),it.optString("showId"),it.optString("feedUrl"),it.optString("guid")) } ?: emptyList()
+        private fun decodeItems(a: JSONArray?): List<PodcastItem> = a?.items()?.map { PodcastItem(it.getString("id"),it.getString("type"),it.optString("title"),it.optString("author"),it.optString("artwork"),"",it.optString("description"),it.optLong("duration"),it.optString("url"),it.optString("showId"),it.optString("feedUrl"),it.optString("guid"),it.optLong("pubDateMs",0L),it.optString("chaptersUrl"),it.optLong("fileSizeBytes",0L)) } ?: emptyList()
         internal fun encode(p: CachedPage) = JSONObject().put("rows",items(p.rows)).put("warning",p.warning)
             .put("shelves",JSONArray().apply { p.shelves.forEach { put(JSONObject().put("id",it.id).put("title",it.title).put("items",items(it.items))) } })
             .put("categories",JSONArray().apply { p.categories.forEach { put(JSONObject().put("id",it.id).put("title",it.title).put("artwork",it.artwork).put("route",it.route).put("color",it.color)) } })

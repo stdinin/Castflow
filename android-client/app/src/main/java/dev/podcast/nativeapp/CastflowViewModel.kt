@@ -3,6 +3,7 @@ package dev.podcast.nativeapp
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -38,12 +39,33 @@ data class CastflowUiState(
     val refreshVersion: Int = 0
 )
 
+sealed interface RssPreviewState {
+    data object Idle : RssPreviewState
+    data object Loading : RssPreviewState
+    data class Ready(val feed: ParsedRssFeed, val alreadySubscribed: Boolean) : RssPreviewState
+    data class Failed(val message: String) : RssPreviewState
+}
+
+data class OpmlImportUiState(
+    val entries: List<OpmlEntry> = emptyList(),
+    val importing: Boolean = false,
+    val completedCount: Int = 0,
+    val totalCount: Int = 0,
+    val successCount: Int = 0,
+    val failedCount: Int = 0,
+    val finished: Boolean = false,
+    val error: String? = null
+)
+
 class CastflowViewModel(application: Application) : AndroidViewModel(application) {
     private val graph = CastflowGraph.get(application)
     val api get() = graph.api
     val downloads get() = graph.downloads
     val progress get() = graph.progress
     val libraryPreferences get() = graph.libraryPreferences
+    val playbackPreferences get() = graph.playbackPreferences
+    val localStore get() = graph.localStore
+    val chapters get() = graph.chapters
     val subtitles get() = graph.subtitles
 
     private val _state = MutableStateFlow(
@@ -53,6 +75,24 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
 
     private val _downloadEntries = MutableStateFlow<Map<String, Downloads.Entry>>(emptyMap())
     val downloadEntries: StateFlow<Map<String, Downloads.Entry>> = _downloadEntries.asStateFlow()
+
+    private val _downloadStorageBytes = MutableStateFlow(0L)
+    val downloadStorageBytes: StateFlow<Long> = _downloadStorageBytes.asStateFlow()
+
+    private val _appleFollowedShowIds = MutableStateFlow<Set<String>>(emptySet())
+    val appleFollowedShowIds: StateFlow<Set<String>> = _appleFollowedShowIds.asStateFlow()
+
+    private val _appleSavedEpisodeIds = MutableStateFlow<Set<String>>(emptySet())
+    val appleSavedEpisodeIds: StateFlow<Set<String>> = _appleSavedEpisodeIds.asStateFlow()
+
+    private val _rssPreview = MutableStateFlow<RssPreviewState>(RssPreviewState.Idle)
+    val rssPreview: StateFlow<RssPreviewState> = _rssPreview.asStateFlow()
+
+    private val _opmlImport = MutableStateFlow(OpmlImportUiState())
+    val opmlImport: StateFlow<OpmlImportUiState> = _opmlImport.asStateFlow()
+
+    private val _refreshingRss = MutableStateFlow(false)
+    val refreshingRss: StateFlow<Boolean> = _refreshingRss.asStateFlow()
 
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val messages = _messages.asSharedFlow()
@@ -68,11 +108,18 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
     private var foreground = true
     private val playbackRequestCounter = AtomicInteger(0)
 
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            refreshDownloadsOnce()
+        }
+    }
+
     fun setForeground(value: Boolean) {
         foreground = value
         if (!value) {
             loadJob?.cancelIfDownloads()
         } else {
+            viewModelScope.launch(Dispatchers.IO) { refreshDownloadsOnce() }
             requestLoad()
         }
     }
@@ -123,13 +170,16 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
         if (showLanding) requestLoad()
     }
 
-    fun submitSearch() {
-        val submitted = _state.value.query.trim()
+    fun submitSearch(overrideQuery: String? = null) {
+        val submitted = (overrideQuery ?: _state.value.query).trim()
         if (submitted.isBlank() &&
             _state.value.submittedQuery.isBlank() &&
             _state.value.categories.isNotEmpty()
         ) {
             return
+        }
+        if (submitted.isNotBlank() && !looksLikeFeedUrl(submitted)) {
+            viewModelScope.launch(Dispatchers.IO) { localStore.addSearchHistory(submitted) }
         }
         _state.update { searchSubmitted(it, submitted) }
         requestLoad()
@@ -204,13 +254,248 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
         clearCookies?.invoke()
         graph.clearAccountState()
         api.storefront = "cn"
-        _downloadEntries.value = emptyMap()
+        _appleFollowedShowIds.value = emptySet()
+        _appleSavedEpisodeIds.value = emptySet()
         _state.value = CastflowUiState()
         requestLoad()
     }
 
     fun newPlaybackRequest(): Int = playbackRequestCounter.incrementAndGet().also { _playbackRequest.value = it }
     fun mediaUserToken(): String? = graph.mediaUserToken()
+
+    fun isShowFollowed(showId: String): Boolean =
+        localStore.isLocallyFollowed(showId) || showId in _appleFollowedShowIds.value
+
+    fun isEpisodeSaved(episodeId: String): Boolean =
+        localStore.isLocallySaved(episodeId) || episodeId in _appleSavedEpisodeIds.value
+
+    fun toggleFollowShow(show: PodcastItem) {
+        viewModelScope.launch {
+            val currentlyFollowed = isShowFollowed(show.id)
+            if (show.id.startsWith("rss_")) {
+                withContext(Dispatchers.IO) { localStore.removeRssSubscription(show.id) }
+                _messages.emit("已取消订阅")
+                refresh()
+                return@launch
+            }
+            if (_state.value.signedIn && isAppleCatalogId(show.id)) {
+                runCatching {
+                    api.update(show, !currentlyFollowed)
+                    if (!currentlyFollowed) {
+                        _appleFollowedShowIds.update { it + show.id }
+                    } else {
+                        _appleFollowedShowIds.update { it - show.id }
+                        withContext(Dispatchers.IO) { localStore.unfollowLocalShow(show.id) }
+                    }
+                    _messages.emit(if (!currentlyFollowed) "已关注节目" else "已移除")
+                    refresh()
+                }.onFailure {
+                    _messages.emit(it.message ?: "操作失败")
+                }
+            } else {
+                withContext(Dispatchers.IO) {
+                    if (currentlyFollowed) localStore.unfollowLocalShow(show.id)
+                    else localStore.followLocalShow(show)
+                }
+                _messages.emit(if (!currentlyFollowed) "已加入本机资料库" else "已移除")
+                refresh()
+            }
+        }
+    }
+
+    fun toggleSaveEpisode(episode: PodcastItem, forceValue: Boolean? = null) {
+        viewModelScope.launch {
+            val shouldSave = forceValue ?: !isEpisodeSaved(episode.id)
+            withContext(Dispatchers.IO) {
+                if (shouldSave) localStore.saveEpisodeLocally(episode)
+                else localStore.unsaveEpisodeLocally(episode.id)
+            }
+            if (_state.value.signedIn && isAppleCatalogId(episode.id)) {
+                runCatching {
+                    api.update(episode, shouldSave)
+                    _appleSavedEpisodeIds.update { if (shouldSave) it + episode.id else it - episode.id }
+                }
+            }
+            _messages.emit(if (shouldSave) "已保存单集" else "已取消保存")
+            if (_state.value.tab == "资料库" && _state.value.section == "已保存") {
+                refresh()
+            }
+        }
+    }
+
+    fun markEpisodePlayed(episode: PodcastItem, completed: Boolean) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                progress.markCompleted(episode.id, episode.duration, completed)
+            }
+            if (_state.value.signedIn && isAppleCatalogId(episode.id)) {
+                runCatching {
+                    api.savePosition(
+                        episode.id,
+                        if (completed) episode.duration.coerceAtLeast(0L) else 0L,
+                        completed,
+                        Instant.now().toString()
+                    )
+                }
+            }
+            _messages.emit("播放状态已更新")
+        }
+    }
+
+    fun markAllEpisodesPlayed(episodes: List<PodcastItem>, completed: Boolean) {
+        if (episodes.isEmpty()) return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                episodes.forEach { ep ->
+                    progress.markCompleted(ep.id, ep.duration, completed)
+                }
+            }
+            _messages.emit(if (completed) "已全部标为已播放" else "已全部标为未播放")
+        }
+    }
+
+    fun previewRssUrl(rawUrl: String) {
+        viewModelScope.launch {
+            _rssPreview.value = RssPreviewState.Loading
+            runCatching {
+                withContext(Dispatchers.IO) { RssFeedHttp.fetchAndParse(rawUrl) }
+            }.onSuccess { parsed ->
+                _rssPreview.value = RssPreviewState.Ready(
+                    feed = parsed,
+                    alreadySubscribed = localStore.isRssSubscribed(parsed.feedUrl)
+                )
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                _rssPreview.value = RssPreviewState.Failed(error.message ?: "无法解析此 RSS 订阅源")
+            }
+        }
+    }
+
+    fun clearRssPreview() {
+        _rssPreview.value = RssPreviewState.Idle
+    }
+
+    fun subscribeRssPreview(groupTag: String = "") {
+        val ready = _rssPreview.value as? RssPreviewState.Ready ?: return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                localStore.upsertRssSubscription(ready.feed, groupTag = groupTag)
+            }
+            _rssPreview.value = RssPreviewState.Idle
+            _messages.emit("已订阅播客")
+            refresh()
+        }
+    }
+
+    fun refreshRssShow(showId: String) {
+        val sub = localStore.findRssSubscription(showId) ?: return
+        viewModelScope.launch {
+            _refreshingRss.value = true
+            runCatching {
+                val parsed = withContext(Dispatchers.IO) { RssFeedHttp.fetchAndParse(sub.feedUrl) }
+                withContext(Dispatchers.IO) { localStore.upsertRssSubscription(parsed) }
+                _messages.emit("订阅源已更新")
+                refresh()
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                withContext(Dispatchers.IO) {
+                    localStore.recordRssRefreshError(showId, error.message ?: "刷新失败")
+                }
+                _messages.emit(error.message ?: "刷新失败")
+            }
+            _refreshingRss.value = false
+        }
+    }
+
+    fun refreshAllRssSubscriptions() {
+        val subs = localStore.rssSubscriptions()
+        if (subs.isEmpty()) {
+            viewModelScope.launch { _messages.emit("暂无 RSS 订阅源") }
+            return
+        }
+        viewModelScope.launch {
+            _refreshingRss.value = true
+            var updated = 0
+            var failed = 0
+            withContext(Dispatchers.IO) {
+                subs.forEach { sub ->
+                    runCatching {
+                        val parsed = RssFeedHttp.fetchAndParse(sub.feedUrl)
+                        localStore.upsertRssSubscription(parsed)
+                        updated++
+                    }.onFailure { err ->
+                        failed++
+                        localStore.recordRssRefreshError(sub.show.id, err.message ?: "刷新失败")
+                    }
+                }
+            }
+            _refreshingRss.value = false
+            _messages.emit(if (failed == 0) "已刷新全部订阅源" else "部分订阅源刷新失败")
+            if (updated > 0) refresh()
+        }
+    }
+
+    fun loadOpmlText(xml: String) {
+        viewModelScope.launch {
+            runCatching { withContext(Dispatchers.Default) { OpmlCodec.parse(xml) } }
+                .onSuccess { entries ->
+                    if (entries.isEmpty()) {
+                        _opmlImport.value = OpmlImportUiState(error = "未在 OPML 中找到有效订阅源")
+                    } else {
+                        _opmlImport.value = OpmlImportUiState(entries = entries)
+                    }
+                }
+                .onFailure { err ->
+                    _opmlImport.value = OpmlImportUiState(error = err.message ?: "OPML 解析失败")
+                }
+        }
+    }
+
+    fun clearOpmlImport() {
+        _opmlImport.value = OpmlImportUiState()
+    }
+
+    fun importOpmlEntries(selected: List<OpmlEntry>) {
+        if (selected.isEmpty()) return
+        viewModelScope.launch {
+            _opmlImport.update {
+                it.copy(
+                    importing = true,
+                    completedCount = 0,
+                    totalCount = selected.size,
+                    successCount = 0,
+                    failedCount = 0,
+                    finished = false,
+                    error = null
+                )
+            }
+            var ok = 0
+            var fail = 0
+            selected.forEachIndexed { index, entry ->
+                runCatching {
+                    val parsed = withContext(Dispatchers.IO) { RssFeedHttp.fetchAndParse(entry.xmlUrl) }
+                    withContext(Dispatchers.IO) {
+                        localStore.upsertRssSubscription(parsed, groupTag = entry.group)
+                    }
+                }.onSuccess { ok++ }.onFailure { fail++ }
+                _opmlImport.update {
+                    it.copy(
+                        completedCount = index + 1,
+                        successCount = ok,
+                        failedCount = fail
+                    )
+                }
+            }
+            _opmlImport.update { it.copy(importing = false, finished = true) }
+            _messages.emit(if (ok > 0) "OPML 导入完成" else "OPML 导入失败")
+            if (ok > 0) refresh()
+        }
+    }
+
+    fun buildOpmlExportXml(): String {
+        val entries = localStore.opmlExportEntries()
+        return OpmlCodec.export(entries)
+    }
 
     fun loadMore() {
         val current = _state.value
@@ -249,18 +534,34 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
     fun download(item: PodcastItem) {
         viewModelScope.launch {
             runCatching {
-                if (_state.value.tab == "资料库" && _state.value.section == "下载") {
-                    graph.downloads.remove(item.id)
-                    _downloadEntries.update { it - item.id }
-                    _state.update { it.copy(rows = it.rows.filterNot { row -> row.id == item.id }) }
+                val alreadyInDownloads = _downloadEntries.value.containsKey(item.id)
+                if ((_state.value.tab == "资料库" && _state.value.section == "下载") || alreadyInDownloads) {
+                    withContext(Dispatchers.IO) { graph.downloads.remove(item.id) }
+                    refreshDownloadsOnce()
+                    if (_state.value.tab == "资料库" && _state.value.section == "下载") {
+                        _state.update { it.copy(rows = it.rows.filterNot { row -> row.id == item.id }) }
+                    }
+                    _messages.emit("已删除下载")
                 } else {
                     val episode = withContext(Dispatchers.IO) {
-                        if (item.audio.isBlank()) api.episode(item.id) else item
+                        if (item.audio.isBlank() && isAppleCatalogId(item.id)) api.episode(item.id) else item
                     }
                     val queued = withContext(Dispatchers.IO) { graph.downloads.enqueue(episode) }
+                    refreshDownloadsOnce()
                     _messages.emit(if (queued) "已开始下载" else "已有下载记录")
                 }
             }.onFailure { _messages.emit(it.message ?: "下载失败") }
+        }
+    }
+
+    fun cancelDownload(episodeId: String) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { graph.downloads.cancel(episodeId) }
+            refreshDownloadsOnce()
+            if (_state.value.tab == "资料库" && _state.value.section == "下载") {
+                _state.update { it.copy(rows = it.rows.filterNot { row -> row.id == episodeId }) }
+            }
+            _messages.emit("已取消下载")
         }
     }
 
@@ -273,6 +574,39 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
                 }
                 .onFailure { _messages.emit("无法重试，请删除后重新下载") }
         }
+    }
+
+    fun clearPlayedDownloads() {
+        viewModelScope.launch {
+            val playedIds = withContext(Dispatchers.IO) {
+                progress.allProgress().filterValues { it.completed }.keys
+            }
+            val removed = withContext(Dispatchers.IO) { graph.downloads.clearCompleted(playedIds) }
+            refreshDownloadsOnce()
+            if (_state.value.tab == "资料库" && _state.value.section == "下载") refresh()
+            _messages.emit(if (removed > 0) "已清理已播放下载" else "没有可清理的已播放下载")
+        }
+    }
+
+    fun clearAllDownloads() {
+        viewModelScope.launch {
+            val removed = withContext(Dispatchers.IO) { graph.downloads.clearAll() }
+            refreshDownloadsOnce()
+            if (_state.value.tab == "资料库" && _state.value.section == "下载") {
+                _state.update { it.copy(rows = emptyList()) }
+            }
+            if (removed > 0) _messages.emit("已清空全部下载")
+        }
+    }
+
+    suspend fun resolveLocalOrRemoteAudio(item: PodcastItem): PodcastItem {
+        val localUri = withContext(Dispatchers.IO) { graph.downloads.localAudioUri(item.id) }
+        if (!localUri.isNullOrBlank()) return item.copy(audio = localUri)
+        if (item.audio.isNotBlank()) return item
+        if (isAppleCatalogId(item.id)) {
+            return withContext(Dispatchers.IO) { api.episode(item.id) }
+        }
+        return withContext(Dispatchers.IO) { localStore.findEpisode(item.id) ?: item }
     }
 
     private fun requestLoad() {
@@ -303,19 +637,62 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
             }
         }
 
+        if (snapshot.detail != null && snapshot.detail.id.startsWith("rss_")) {
+            handledRefresh = snapshot.refreshVersion
+            val episodes = withContext(Dispatchers.IO) { localStore.episodesForRssShow(snapshot.detail.id) }
+            if (generation != loadGeneration) return
+            _state.update {
+                it.copy(
+                    pageKey = pageKey,
+                    rows = episodes,
+                    shelves = emptyList(),
+                    loading = false,
+                    error = null,
+                    hasMore = false,
+                    cursors = emptyList()
+                )
+            }
+            return
+        }
+
         if (snapshot.tab == "资料库" && snapshot.section == "下载" && snapshot.detail == null && snapshot.browseCategory == null) {
             handledRefresh = snapshot.refreshVersion
             _state.update { it.copy(pageKey = pageKey, loading = true, error = null, hasMore = false, cursors = emptyList()) }
-            val entries = withContext(Dispatchers.IO) { graph.downloads.entries() }
+            val entries = withContext(Dispatchers.IO) {
+                _downloadStorageBytes.value = graph.downloads.totalDownloadedBytes()
+                graph.downloads.entries()
+            }
             if (generation != loadGeneration) return
             _downloadEntries.value = entries.associateBy { it.item.id }
             _state.update { it.copy(rows = entries.map { entry -> entry.item }, loading = false, pageKey = pageKey) }
             while (foreground && generation == loadGeneration && _state.value.tab == "资料库" && _state.value.section == "下载") {
                 if (_downloadEntries.value.values.none { it.active }) break
                 delay(3000)
-                val latest = withContext(Dispatchers.IO) { graph.downloads.entries() }
+                val latest = withContext(Dispatchers.IO) {
+                    _downloadStorageBytes.value = graph.downloads.totalDownloadedBytes()
+                    graph.downloads.entries()
+                }
                 if (generation != loadGeneration) break
                 _downloadEntries.value = latest.associateBy { it.item.id }
+            }
+            return
+        }
+
+        val isLocalOnlyLibrary = snapshot.tab == "资料库" && !snapshot.signedIn && snapshot.detail == null && snapshot.browseCategory == null
+        if (isLocalOnlyLibrary) {
+            handledRefresh = snapshot.refreshVersion
+            val localRows = withContext(Dispatchers.IO) { localLibraryRows(snapshot.section) }
+            if (generation != loadGeneration) return
+            _state.update {
+                it.copy(
+                    pageKey = pageKey,
+                    rows = localRows,
+                    shelves = emptyList(),
+                    loading = false,
+                    error = null,
+                    hasMore = false,
+                    cursors = emptyList()
+                )
             }
             return
         }
@@ -360,7 +737,8 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
                 }
                 snapshot.tab == "主页" -> {
                     val editorial = api.home(snapshot.signedIn)
-                    shelves = editorial
+                    val localShelves = withContext(Dispatchers.IO) { localHomeShelves() }
+                    shelves = uniqueEditorialSections(localShelves + editorial)
                     warning = api.homeFailures.joinToString("、")
                 }
                 snapshot.tab == "搜索" && snapshot.submittedQuery.isBlank() -> categories = api.categories()
@@ -375,10 +753,14 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
                         "最近播放" -> "recent/played/podcast-episodes"
                         else -> "library/podcasts"
                     }
-                    api.library(path).also {
-                        rows = it.items
-                        cursors = it.cursors
+                    val remote = api.library(path)
+                    when (snapshot.section) {
+                        "已保存" -> _appleSavedEpisodeIds.value = remote.items.map { it.id }.toSet()
+                        "概览", "节目" -> _appleFollowedShowIds.value = remote.items.map { it.id }.toSet()
                     }
+                    val localRows = withContext(Dispatchers.IO) { localLibraryRows(snapshot.section) }
+                    rows = mergeLocalAndRemoteLibrary(snapshot.section, localRows, remote.items)
+                    cursors = remote.cursors
                 }
                 snapshot.tab == "排行榜" -> api.charts(
                     episodes = snapshot.section == "单集",
@@ -397,7 +779,9 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
                 shelves = emptyList()
             }
             if (cached != null) {
-                if (snapshot.tab != "排行榜") rows = updatedFirst(rows, cached.rows) { item -> item.type + ":" + item.id to item }
+                if (snapshot.tab != "排行榜" && snapshot.tab != "资料库") {
+                    rows = updatedFirst(rows, cached.rows) { item -> item.type + ":" + item.id to item }
+                }
                 if (snapshot.tab != "新发现") shelves = updatedFirst(shelves, cached.shelves) { section -> section.title to section.items }
                 categories = updatedFirst(categories, cached.categories) { category -> category.id to category }
             }
@@ -417,12 +801,56 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
         } catch (error: Exception) {
             if (error is CancellationException) throw error
             if (generation != loadGeneration) return
+            if (snapshot.tab == "资料库") {
+                val fallbackLocal = withContext(Dispatchers.IO) { localLibraryRows(snapshot.section) }
+                if (fallbackLocal.isNotEmpty()) {
+                    _state.update { it.copy(rows = fallbackLocal, loading = false, error = null) }
+                    return
+                }
+            }
             _state.update { it.copy(loading = false, error = error.message ?: "加载失败，请重试") }
         }
     }
 
+    private fun localLibraryRows(section: String): List<PodcastItem> = when (section) {
+        "已保存" -> localStore.current().localSavedEpisodes
+        "最新单集" -> localStore.allRssLatestEpisodes()
+        "最近播放" -> localStore.current().playbackHistory.map { it.episode }
+        else -> localStore.allLocalShows()
+    }
+
+    private fun localHomeShelves(): List<EditorialSection> = buildList {
+        val rssLatest = localStore.allRssLatestEpisodes(12)
+        if (rssLatest.isNotEmpty()) {
+            add(EditorialSection("local-rss-new", "新单集", rssLatest))
+        }
+        val history = localStore.current().playbackHistory
+            .map { it.episode }
+            .filter { ep ->
+                val p = progress.getLocal(ep.id)
+                p != null && !p.completed && p.positionMs > 0L
+            }
+            .take(12)
+        if (history.isNotEmpty()) {
+            add(EditorialSection("local-continue", "继续播放", history))
+        }
+    }
+
+    private fun mergeLocalAndRemoteLibrary(
+        section: String,
+        local: List<PodcastItem>,
+        remote: List<PodcastItem>
+    ): List<PodcastItem> {
+        val merged = (local + remote).distinctBy { it.type + ":" + it.id }
+        return if (section == "最新单集") merged.sortedByDescending { it.pubDateMs } else merged
+    }
+
     private suspend fun refreshDownloadsOnce() {
-        _downloadEntries.value = withContext(Dispatchers.IO) { graph.downloads.entries() }.associateBy { it.item.id }
+        val entries = withContext(Dispatchers.IO) {
+            _downloadStorageBytes.value = graph.downloads.totalDownloadedBytes()
+            graph.downloads.entries()
+        }
+        _downloadEntries.value = entries.associateBy { it.item.id }
     }
 
     private suspend fun writeCache(state: CastflowUiState) {
@@ -438,6 +866,22 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
             graph.pageCache.write(graph.mediaUserToken(), state.pageKey, snapshot)
         }
     }
+}
+
+private val bareFeedUrlRegex = Regex(
+    """^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}/.*(?:rss|feed|atom|\.xml)""",
+    RegexOption.IGNORE_CASE
+)
+
+internal fun looksLikeFeedUrl(raw: String): Boolean {
+    val trimmed = raw.trim()
+    if (trimmed.isBlank() || trimmed.any(Char::isWhitespace)) return false
+    return trimmed.startsWith("https://", ignoreCase = true) ||
+        trimmed.startsWith("http://", ignoreCase = true) ||
+        trimmed.startsWith("feed://", ignoreCase = true) ||
+        trimmed.startsWith("itpc://", ignoreCase = true) ||
+        trimmed.startsWith("podcast://", ignoreCase = true) ||
+        bareFeedUrlRegex.containsMatchIn(trimmed)
 }
 
 internal fun searchInputChanged(state: CastflowUiState, query: String): CastflowUiState =
