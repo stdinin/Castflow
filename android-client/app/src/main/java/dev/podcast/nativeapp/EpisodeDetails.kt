@@ -26,6 +26,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -37,6 +38,7 @@ fun EpisodeDetails(
     initial: PodcastItem,
     api: Api,
     chapterRepository: ChapterRepository,
+    currentPlaying: Boolean?,
     isSaved: Boolean,
     isDownloaded: Boolean,
     isPlayed: Boolean,
@@ -57,11 +59,11 @@ fun EpisodeDetails(
         if (isAppleCatalogId(initial.id)) {
             try {
                 val details = api.episode(initial.id)
-                item = if (initial.audio.startsWith("content://")) {
-                    details.copy(audio = initial.audio)
-                } else {
-                    mergeEpisodeMetadata(initial, details)
-                }
+                val merged = mergeEpisodeMetadata(initial, details)
+                item = merged.copy(
+                    audio = if (initial.audio.startsWith("content://")) initial.audio else merged.audio,
+                    duration = if (currentPlaying != null && initial.duration > 0) initial.duration else merged.duration
+                )
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 if (initial.description.isBlank()) error = "详细介绍暂时无法加载"
@@ -74,9 +76,7 @@ fun EpisodeDetails(
     val artworkColors = rememberArtworkColors(item.artwork)
     val colors = if (theme.isDark) ArtworkColors(theme.background, theme.text, theme.playerBackground) else artworkColors
     val context = LocalContext.current
-    val timestamps = remember(item.description, item.duration) {
-        ChapterParser.extractAllTimestamps(item.description, item.duration).take(12)
-    }
+    var expanded by remember(initial.id) { mutableStateOf(false) }
 
     SoftSheet(onDismissRequest = onDismiss, containerColor = colors.background, contentColor = colors.foreground) {
         Column(
@@ -113,7 +113,11 @@ fun EpisodeDetails(
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(containerColor = colors.foreground, contentColor = colors.background)
             ) {
-                LocalizedText("播放单集")
+                LocalizedText(when (currentPlaying) {
+                    true -> "暂停"
+                    false -> "继续播放"
+                    null -> "播放单集"
+                })
             }
             Row(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -162,7 +166,7 @@ fun EpisodeDetails(
             if (chapters.isNotEmpty()) {
                 LocalizedText("章节", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    chapters.take(8).forEach { chapter ->
+                    (if (expanded) chapters else chapters.take(5)).forEach { chapter ->
                         Row(
                             Modifier
                                 .fillMaxWidth()
@@ -174,26 +178,15 @@ fun EpisodeDetails(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(clock(chapter.startMs), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = colors.secondary)
-                            Text(chapter.title, fontSize = 14.sp, maxLines = 1)
+                            Text(chapter.title, fontSize = 14.sp)
                         }
                     }
                 }
-            } else if (timestamps.isNotEmpty()) {
-                LocalizedText("快速跳转时间点", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    timestamps.forEach { (label, ms) ->
+                if (chapters.size > 5) {
+                    SoftTextButton(onClick = { expanded = !expanded }) {
                         Text(
-                            label,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(colors.foreground.copy(alpha = .10f))
-                                .glassTap { onPlayAt(item, ms); onDismiss() }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
+                            if (expanded) stringResource(R.string.player_less_chapters)
+                            else stringResource(R.string.player_all_chapters, chapters.size),
                             color = colors.foreground
                         )
                     }
@@ -201,11 +194,10 @@ fun EpisodeDetails(
             }
 
             error?.let { LocalizedText(it) }
-            val renderedDesc = remember(item.description) {
-                android.text.Html.fromHtml(item.description, 0).toString().trim()
-            }
-            if (renderedDesc.isNotBlank()) {
-                Text(renderedDesc, fontSize = 15.sp, lineHeight = 23.sp)
+            Text(stringResource(R.string.player_notes), fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            EpisodeNotes(item.description, item.duration, colors.foreground) { position ->
+                onPlayAt(item, position)
+                onDismiss()
             }
         }
     }

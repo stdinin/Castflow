@@ -460,4 +460,12 @@
     <string name="rss_save_failed">无法保存订阅</string>
     <string name="search_no_matching_shows">没有找到匹配的节目</string>
     <string name="search_no_matching_episodes">没有找到匹配的单集</string>
+    <string name="player_open_show">进入节目</string>
+    <string name="player_chapters_notes">章节与简介</string>
+    <string name="player_notes">本集简介</string>
+    <string name="player_no_notes">本集暂无简介</string>
+    <string name="player_less_chapters">收起章节</string>
+    <string name="player_all_chapters">查看全部 %1$d 个章节</string>
+    <string name="player_time_jump">按时间跳转</string>
+    <string name="player_current_chapter">当前章节</string>
 </resources>

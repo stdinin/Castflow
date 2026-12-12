@@ -183,6 +183,7 @@ internal fun downloadRecord(item: PodcastItem, downloadId: Long): JSONObject = J
     .put("title", item.title)
     .put("author", item.author)
     .put("artwork", item.artwork)
+    .put("description", item.description.take(20_000))
     .put("duration", item.duration)
     .put("audio", item.audio)
     .put("showId", item.showId)
@@ -199,7 +200,7 @@ internal fun downloadItem(id: String, record: JSONObject): PodcastItem = Podcast
     author = record.getString("author"),
     artwork = record.optString("artwork"),
     audio = record.optString("audio"),
-    description = "",
+    description = record.optString("description"),
     duration = record.optLong("duration"),
     url = record.optString("url"),
     showId = record.optString("showId"),

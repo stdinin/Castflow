@@ -460,4 +460,12 @@
     <string name="rss_save_failed">Could not save the subscription</string>
     <string name="search_no_matching_shows">No matching shows</string>
     <string name="search_no_matching_episodes">No matching episodes</string>
+    <string name="player_open_show">Open show</string>
+    <string name="player_chapters_notes">Chapters and show notes</string>
+    <string name="player_notes">Show notes</string>
+    <string name="player_no_notes">No notes provided for this episode</string>
+    <string name="player_less_chapters">Collapse chapters</string>
+    <string name="player_all_chapters">Show all chapters (%1$d)</string>
+    <string name="player_time_jump">Jump by time</string>
+    <string name="player_current_chapter">Current chapter</string>
 </resources>

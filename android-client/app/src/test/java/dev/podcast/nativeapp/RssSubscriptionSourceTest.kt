@@ -62,6 +62,16 @@ class RssSubscriptionSourceTest {
         assertEquals("https://example.com/new-0.mp3", restored.episodes.last().audio)
     }
 
+    @Test
+    fun onlyResolvesCatalogDescriptionsFromShowLinks() {
+        val show = PodcastItem("rss_1", "podcasts", "Show", "", "", "", "", 0,
+            url = "https://podcasts.apple.com/cn/podcast/show/id123?uo=4")
+        assertEquals("123", catalogShowId(show))
+        assertNull(catalogShowId(show.copy(url = "https://example.org/id123")))
+        assertNull(catalogShowId(show.copy(type = "podcast-episodes")))
+        assertNull(catalogShowId(show.copy(url = "https://podcasts.apple.com/cn/podcast/idabc")))
+    }
+
     private fun listing(id: String, feedUrl: String): JSONObject = JSONObject()
         .put("kind", "podcast")
         .put("collectionId", id.toLong())

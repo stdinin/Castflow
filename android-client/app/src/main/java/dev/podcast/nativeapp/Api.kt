@@ -341,6 +341,10 @@ class Api(
         return resultsPage(request(searchPath(term, storefront, category)))
     }
     suspend fun library(path: String): PageResult<PodcastItem> = page(request("/v1/me/$path?limit=30", true))
+    suspend fun podcast(id: String): PodcastItem {
+        require(isAppleCatalogId(id))
+        return request("/v1/catalog/$storefront/podcasts/$id").getJSONArray("data").getJSONObject(0).item()
+    }
     suspend fun episodes(id: String): PageResult<PodcastItem> = page(request("/v1/catalog/$storefront/podcasts/$id?include=episodes").optJSONArray("data")?.optJSONObject(0)?.optJSONObject("relationships")?.optJSONObject("episodes") ?: JSONObject())
     internal suspend fun publicPodcastEpisodes(id: String, region: String): List<PodcastItem> {
         require(isAppleCatalogId(id) && region.matches(Regex("[a-z]{2}")))

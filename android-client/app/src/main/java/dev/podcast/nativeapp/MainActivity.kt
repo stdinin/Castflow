@@ -252,6 +252,18 @@ class MainActivity : ComponentActivity() {
     val submittedQuery = uiState.submittedQuery
     val searchCategory = uiState.searchCategory
     val detail = uiState.detail
+    var showDescription by remember(detail) { mutableStateOf(detail?.description.orEmpty()) }
+    LaunchedEffect(detail) {
+        // The catalog listing used by OPML imports only includes a link to the show.
+        if (detail != null && detail.description.isBlank()) {
+            val id = catalogShowId(detail) ?: return@LaunchedEffect
+            try {
+                showDescription = api.podcast(id).description
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+            }
+        }
+    }
     var episodeInfo by remember { mutableStateOf<PodcastItem?>(null) }
     val rows = uiState.rows
     val shelves = uiState.shelves
@@ -538,7 +550,7 @@ class MainActivity : ComponentActivity() {
         background = bg,
         playerCoversBars = playerCoversBars
     )
-    fun closeFullPlayer(after: () -> Unit = {}) {
+    fun closeFullPlayer() {
         scope.launch {
             animatePlayerProgress(
                 state = playerExpandProgress,
@@ -546,7 +558,6 @@ class MainActivity : ComponentActivity() {
                 animationSpec = MotionTokens.playerCollapse()
             )
             fullPlayer = false
-            after()
         }
     }
     Box(Modifier.fillMaxSize().background(bg)) {
@@ -813,18 +824,22 @@ class MainActivity : ComponentActivity() {
                             LocalizedIcon(Icons.Rounded.Tune, "节目设置", tint = ink)
                         }
                     }
-                    if (show.description.isNotBlank()) {
-                        var expanded by remember(show.id) { mutableStateOf(false) }
+                    var expanded by remember(show.id) { mutableStateOf(false) }
+                    if (showDescription.isNotBlank()) {
                         androidx.compose.material3.Text(
-                            remember(show.description) { android.text.Html.fromHtml(show.description, 0).toString().trim() },
+                            remember(showDescription) { ChapterParser.plainNotes(showDescription) },
                             color = secondaryInk,
                             maxLines = if (expanded) Int.MAX_VALUE else 3,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.fillMaxWidth().glassTap { expanded = !expanded }
                         )
+                    }
+                    if (showDescription.isNotBlank() || show.id.startsWith("rss_")) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            SoftTextButton(onClick = { expanded = !expanded }) {
-                                LocalizedText(if (expanded) "收起简介" else "更多", color = ink)
+                            if (showDescription.isNotBlank()) {
+                                SoftTextButton(onClick = { expanded = !expanded }) {
+                                    LocalizedText(if (expanded) "收起简介" else "更多", color = ink)
+                                }
                             }
                             if (show.id.startsWith("rss_")) {
                                 SoftTextButton(onClick = { viewModel.refreshRssShow(show.id) }, enabled = !refreshingRss) {
@@ -1326,24 +1341,6 @@ class MainActivity : ComponentActivity() {
             onCoverBounds = { if (!fullPlayer) miniPlayerCoverBounds = it }
         )
     }
-    episodeInfo?.let { item ->
-        EpisodeDetails(
-            initial = item,
-            api = api,
-            chapterRepository = viewModel.chapters,
-            isSaved = item.id in allSavedIds,
-            isDownloaded = item.id in downloadedIds,
-            isPlayed = item.id in playedIds,
-            onDismiss = { episodeInfo = null },
-            onPlay = { play(it, queueItems = if (detail != null) pageRows else emptyList()) },
-            onPlayAt = { ep, posMs -> play(ep, startAtMs = posMs, queueItems = if (detail != null) pageRows else emptyList()) },
-            onPlayNext = { play(it, playNext = true) },
-            onSave = { viewModel.toggleSaveEpisode(it) },
-            onQueue = { play(it, enqueue = true) },
-            onDownload = { viewModel.download(it) },
-            onMark = { ep, complete -> viewModel.markEpisodePlayed(ep, complete) }
-        )
-    }
     editor?.let { action -> LibraryEditor(libraryPreferences, action == "编辑置顶项", { editor = null }) { layoutRevision++; editor = null } }
     AnimatedVisibility(
         appSettings,
@@ -1401,9 +1398,46 @@ class MainActivity : ComponentActivity() {
             auth = false
         }
     }) }
-    if(fullPlayer) (pendingPlayback ?: current)?.let { displayed ->
+    val playerGlass = remember { HazeState() }
+    if (fullPlayer) (pendingPlayback ?: current)?.let { source ->
+        val localEpisode = remember(source.id, localRevision) { viewModel.localStore.findEpisode(source.id) }
+        val initial = if (source.description.isBlank() && localEpisode != null) {
+            mergeEpisodeMetadata(source, localEpisode).copy(audio = source.audio)
+        } else source
+        var displayed by remember(initial) { mutableStateOf(initial) }
+        LaunchedEffect(initial) {
+            // Media3 restores queue entries without long descriptions.
+            if (isAppleCatalogId(initial.id) && (initial.description.isBlank() || initial.showId.isBlank())) {
+                try {
+                    displayed = mergeEpisodeMetadata(initial, api.episode(initial.id)).copy(audio = initial.audio)
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                }
+            }
+        }
+        val showId = displayed.showId
+        val knownShow = remember(showId, detail, localRevision) {
+            detail?.takeIf { it.id == showId } ?: viewModel.localStore.allLocalShows().find { it.id == showId }
+        }
+        var parentShow by remember(showId, knownShow) { mutableStateOf(knownShow) }
+        LaunchedEffect(showId, knownShow) {
+            if (knownShow == null && isAppleCatalogId(showId)) {
+                try {
+                    parentShow = api.podcast(showId)
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                }
+            }
+        }
         FullPlayer(
             item = displayed,
+            show = parentShow,
+            onShow = { show ->
+                if (detail?.id != show.id) viewModel.openDetail(show)
+                closeFullPlayer()
+            },
+            overlayOpen = episodeInfo != null || queue,
+            playerGlass = playerGlass,
             playing = playing,
             loading = playbackLoading,
             player = player,
@@ -1422,61 +1456,103 @@ class MainActivity : ComponentActivity() {
             },
             onToggle = ::togglePlayback,
             onNext = { player?.seekToNextMediaItem() },
-            onSeek = { player?.seekTo(it) },
+            onSeek = { position ->
+                if (player?.currentMediaItem?.mediaId == displayed.id) player?.seekTo(position)
+                else play(displayed, startAtMs = position)
+            },
             onSpeed = { player?.setPlaybackSpeed(it); PlaybackService.active?.setTemporarySpeed(it) },
-            onQueue = { closeFullPlayer { queue = true } },
+            onQueue = { queue = true },
             onSave = { viewModel.toggleSaveEpisode(displayed) },
             onDownload = { viewModel.download(displayed) },
-            onEpisodeInfo = { closeFullPlayer { episodeInfo = displayed } },
+            onEpisodeInfo = { episodeInfo = displayed },
             onSleep = { PlaybackService.active?.setSleep(it) },
             onExtendSleep = { PlaybackService.active?.extendSleep(it) },
             onSleepEndOfEpisode = { PlaybackService.active?.setSleepEndOfEpisode() },
             onStatusCoverage = { playerCoversBars.value = it }
         )
     }
-    if (queue) {
-        val controller = player
-        val entries = remember(queueRefresh, controller?.mediaItemCount) {
-            (0 until (controller?.mediaItemCount ?: 0)).map { controller!!.getMediaItemAt(it) }
+    CompositionLocalProvider(LocalGlassState provides if (fullPlayer) playerGlass else LocalGlassState.current) {
+        episodeInfo?.let { item ->
+            val isCurrent = current?.id == item.id && pendingPlayback == null
+            val info = remember(item, localRevision) {
+                if (item.description.isNotBlank()) item
+                else viewModel.localStore.findEpisode(item.id)?.let { item.copy(description = it.description) } ?: item
+            }
+            EpisodeDetails(
+                initial = if (isCurrent) info.copy(duration = player?.duration?.takeIf { it > 0 } ?: info.duration) else info,
+                api = api,
+                chapterRepository = viewModel.chapters,
+                currentPlaying = if (isCurrent) playing else null,
+                isSaved = item.id in allSavedIds,
+                isDownloaded = item.id in downloadedIds,
+                isPlayed = item.id in playedIds,
+                onDismiss = { episodeInfo = null },
+                onPlay = {
+                    if (isCurrent) togglePlayback()
+                    else play(it, queueItems = if (detail != null) pageRows else emptyList())
+                },
+                onPlayAt = { ep, posMs ->
+                    if (isCurrent) player?.seekTo(posMs)
+                    else play(ep, startAtMs = posMs, queueItems = if (detail != null) pageRows else emptyList())
+                },
+                onPlayNext = { play(it, playNext = true) },
+                onSave = { viewModel.toggleSaveEpisode(it) },
+                onQueue = { play(it, enqueue = true) },
+                onDownload = { viewModel.download(it) },
+                onMark = { ep, complete -> viewModel.markEpisodePlayed(ep, complete) }
+            )
         }
-        EnhancedQueueSheet(
-            entries = entries,
-            currentIndex = controller?.currentMediaItemIndex?.coerceAtLeast(0) ?: 0,
-            currentPositionMs = controller?.currentPosition?.coerceAtLeast(0L) ?: 0L,
-            speed = activeSpeed,
-            playedIds = playedIds,
-            onSelectIndex = { index ->
-                controller?.seekToDefaultPosition(index)
-                controller?.play()
-            },
-            onMove = { from, to ->
-                if (to in entries.indices) {
-                    controller?.moveMediaItem(from, to)
-                    queueRefresh++
-                }
-            },
-            onRemove = { index ->
-                controller?.removeMediaItem(index)
-                queueRefresh++
-            },
-            onRemovePlayed = {
-                if (controller != null) {
-                    for (i in (controller.mediaItemCount - 1) downTo 0) {
-                        val id = controller.getMediaItemAt(i).mediaId
-                        if (id in playedIds && i != controller.currentMediaItemIndex) {
-                            controller.removeMediaItem(i)
-                        }
+        if (queue) {
+            val controller = player
+            val entries = remember(queueRefresh, controller?.mediaItemCount) {
+                (0 until (controller?.mediaItemCount ?: 0)).map { controller!!.getMediaItemAt(it) }
+            }
+            EnhancedQueueSheet(
+                entries = entries,
+                currentIndex = controller?.currentMediaItemIndex?.coerceAtLeast(0) ?: 0,
+                currentPositionMs = controller?.currentPosition?.coerceAtLeast(0L) ?: 0L,
+                speed = activeSpeed,
+                playedIds = playedIds,
+                onSelectIndex = { index ->
+                    if (controller?.currentMediaItemIndex != index) controller?.seekToDefaultPosition(index)
+                    controller?.play()
+                },
+                onMove = { from, to ->
+                    if (to in entries.indices) {
+                        controller?.moveMediaItem(from, to)
+                        queueRefresh++
                     }
+                },
+                onRemove = { index ->
+                    if (entries.size == 1) {
+                        fullPlayer = false
+                        playerExpandProgress.floatValue = 0f
+                        queue = false
+                    }
+                    controller?.removeMediaItem(index)
                     queueRefresh++
-                }
-            },
-            onClearAll = {
-                controller?.clearMediaItems()
-                queueRefresh++
-                queue = false
-            },
-            onDismiss = { queue = false }
-        )
+                },
+                onRemovePlayed = {
+                    if (controller != null) {
+                        for (i in (controller.mediaItemCount - 1) downTo 0) {
+                            val id = controller.getMediaItemAt(i).mediaId
+                            if (id in playedIds && i != controller.currentMediaItemIndex) {
+                                controller.removeMediaItem(i)
+                            }
+                        }
+                        queueRefresh++
+                    }
+                },
+                onClearAll = {
+                    fullPlayer = false
+                    playerExpandProgress.floatValue = 0f
+                    controller?.clearMediaItems()
+                    queueRefresh++
+                    queue = false
+                },
+                onDismiss = { queue = false }
+            )
+        }
     }
     rssSheetInitialUrl?.let { initialUrl ->
         SubscribeRssSheet(

@@ -13,13 +13,40 @@ data class EpisodeChapter(
 )
 
 object ChapterParser {
-    private val htmlTagRegex = Regex("<[^>]*>")
-    private val lineTimestampRegex = Regex(
-        """^\s*[\[\(]?((?:\d{1,2}:)?\d{1,2}:\d{2})[\]\)]?\s*(?:[-–—|·:]\s*|\s+)(.+?)\s*$"""
-    )
-    private val inlineTimestampRegex = Regex(
-        """(?<![:\d])((?:\d{1,2}:)?\d{1,2}:\d{2})(?![:\d])"""
-    )
+    private val breaks = Regex("""(?i)<(?:br\s*/?|/?(?:p|div|li|h[1-6]|tr)\b[^>]*)>""")
+    private val tags = Regex("""</?[a-zA-Z][^>]*>""")
+    private val entities = Regex("""&(?:#(x[\da-fA-F]+|\d+)|amp|lt|gt|quot|apos|nbsp|ndash|mdash);""")
+    private val extraLines = Regex("""\n{3,}""")
+    private val timestamp = Regex("""(?<!\d)(?<!\d[:：])(?:\d{1,2}[:：]\d{1,2}[:：]\d{2}|\d{1,2}[:：]\d{2}(?!\d|[:：]\d))""")
+    private val heading = Regex("""(?:时间轴|时间线|时间戳|收听地图|收听提示|章节|你将听到|本期内容包括|本期剧透|时间节点|[Tt]ime[lL]ine)[^\p{L}\d]*$""")
+    private val marker = Regex("""^[\s•·*➤\-–—|【\[(（「]*$""")
+    private val rangeSeparator = Regex("""^[-–—~～至]+$""")
+    private val endCredits = Regex("""(?:欢迎关注[：:]|\.{3}去小宇宙查看|在小宇宙查看该单集文稿).*$""")
+    private val titlePrefix = Regex("""^[\s\])】）」\-–—|｜·:：、]+""")
+
+    /** Preserve plain-text line breaks as well as RSS HTML paragraphs. */
+    fun plainNotes(description: String): String = description
+        .replace(breaks, "\n")
+        .replace(tags, "")
+        .replace(entities) { entity ->
+            when (entity.value) {
+                "&amp;" -> "&"
+                "&lt;" -> "<"
+                "&gt;" -> ">"
+                "&quot;" -> "\""
+                "&apos;" -> "'"
+                "&nbsp;" -> " "
+                "&ndash;" -> "–"
+                "&mdash;" -> "—"
+                else -> {
+                    val number = entity.groupValues[1]
+                    val code = if (number.startsWith('x')) number.drop(1).toIntOrNull(16) else number.toIntOrNull()
+                    code?.takeIf { Character.isValidCodePoint(it) }?.let { String(Character.toChars(it)) } ?: entity.value
+                }
+            }
+        }
+        .replace('\u00a0', ' ').replace('\u3000', ' ').replace("\u200b", "")
+        .lines().joinToString("\n") { it.trim() }.replace(extraLines, "\n\n").trim()
 
     fun extractPodloveChapters(itemElement: Element): List<EpisodeChapter> {
         val nodes = itemElement.getElementsByTagNameNS("*", "chapter")
@@ -35,7 +62,7 @@ object ChapterParser {
                 url = el.getAttribute("href").trim(),
                 imageUrl = el.getAttribute("image").trim()
             )
-        }.sortedBy { it.startMs }.distinctBy { it.startMs to it.title }
+        }.sortedBy { it.startMs }.distinctBy { it.startMs }
     }
 
     fun parsePodcastIndexJson(json: String): List<EpisodeChapter> = runCatching {
@@ -53,52 +80,75 @@ object ChapterParser {
                 url = entry.optString("url").trim(),
                 imageUrl = entry.optString("img").trim()
             )
-        }.sortedBy { it.startMs }.distinctBy { it.startMs to it.title }
+        }.sortedBy { it.startMs }.distinctBy { it.startMs }
     }.getOrDefault(emptyList())
 
     fun parseShownotesChapters(description: String, episodeDurationMs: Long = 0L): List<EpisodeChapter> {
-        if (description.isBlank()) return emptyList()
-        val plain = description
-            .replace(Regex("(?i)<br\\s*/?>"), "\n")
-            .replace(Regex("(?i)</(?:p|div|li|h[1-6])>"), "\n")
-            .replace(htmlTagRegex, "")
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&nbsp;", " ")
         val found = mutableListOf<EpisodeChapter>()
-        plain.lineSequence().forEach { line ->
-            val match = lineTimestampRegex.matchEntire(line) ?: return@forEach
-            val startMs = parseChapterTimeMs(match.groupValues[1]) ?: return@forEach
-            if (episodeDurationMs > 0L && startMs >= episodeDurationMs) return@forEach
-            val title = match.groupValues[2].trim().take(160)
-            if (title.isNotBlank()) {
-                found += EpisodeChapter(startMs = startMs, title = title)
+        for (line in plainNotes(description).lineSequence()) {
+            val marks = timestamp.findAll(line).toList()
+            if (marks.isEmpty()) continue
+            val prefix = line.substring(0, marks.first().range.first)
+            // Some publishers put the timestamp after the title, e.g. "Interview (03:20)".
+            val suffixTime = marks.size == 1 && (prefix.endsWith('(') || prefix.endsWith('（')) &&
+                line.substring(marks.first().range.last + 1).trim() in setOf(")", "）", "\")", "”）")
+            if (!suffixTime && !marker.matches(prefix) && !heading.containsMatchIn(prefix) && marks.size < 3) continue
+
+            var i = 0
+            while (i < marks.size) {
+                val mark = marks[i++]
+                var titleStart = mark.range.last + 1
+                // Treat "02:10 – 04:30 Topic" as a single entry.
+                if (i < marks.size && rangeSeparator.matches(line.substring(titleStart, marks[i].range.first).trim())) {
+                    titleStart = marks[i++].range.last + 1
+                }
+                val start = parseChapterTimeMs(mark.value) ?: continue
+                val titleEnd = marks.getOrNull(i)?.range?.first ?: line.length
+                val raw = if (suffixTime) prefix.dropLast(1) else line.substring(titleStart, titleEnd)
+                val title = raw.replace(endCredits, "")
+                    .replace(titlePrefix, "").trimEnd(' ', '[', '【', '(', '（').trim()
+                if (title.isNotBlank()) found += EpisodeChapter(start, title.take(240))
             }
         }
-        val distinct = found.sortedBy { it.startMs }.distinctBy { it.startMs }
-        return if (distinct.size >= 2) distinct else emptyList()
+        val distinct = found.distinctBy { it.startMs }.sortedBy { it.startMs }
+        return if (distinct.size >= 2) playableChapters(distinct, episodeDurationMs) else emptyList()
     }
 
-    fun extractAllTimestamps(description: String, episodeDurationMs: Long = 0L): List<Pair<String, Long>> {
-        if (description.isBlank()) return emptyList()
-        val plain = description.replace(htmlTagRegex, " ")
-        return inlineTimestampRegex.findAll(plain).mapNotNull { match ->
-            val label = match.groupValues[1]
-            val ms = parseChapterTimeMs(label) ?: return@mapNotNull null
+    internal fun playableChapters(chapters: List<EpisodeChapter>, durationMs: Long): List<EpisodeChapter> =
+        chapters.filter { it.startMs >= 0 && (durationMs <= 0 || it.startMs < durationMs) }
+
+    internal fun quickSeekPoints(durationMs: Long): List<Long> {
+        val minute = 60_000L
+        if (durationMs < minute) return emptyList()
+        val interval = when {
+            durationMs <= 5 * minute -> 30_000L
+            durationMs <= 15 * minute -> minute
+            durationMs <= 45 * minute -> 2 * minute
+            else -> 5 * minute
+        }
+        return (0L until durationMs step maxOf(interval, durationMs / 120)).toList()
+    }
+
+    internal fun timestampRanges(plain: String, episodeDurationMs: Long): Sequence<Pair<IntRange, Long>> =
+        timestamp.findAll(plain).mapNotNull { match ->
+            val ms = parseChapterTimeMs(match.value) ?: return@mapNotNull null
             if (episodeDurationMs > 0L && ms >= episodeDurationMs) return@mapNotNull null
-            label to ms
-        }.distinctBy { it.second }.toList()
+            match.range to ms
+        }
+
+    fun extractAllTimestamps(description: String, episodeDurationMs: Long = 0L): List<Pair<String, Long>> {
+        val plain = plainNotes(description)
+        return timestampRanges(plain, episodeDurationMs).map { (range, ms) -> plain.substring(range) to ms }
+            .distinctBy { it.second }.toList()
     }
 
     fun parseChapterTimeMs(raw: String): Long? {
-        val cleaned = raw.trim()
+        val cleaned = raw.trim().replace('：', ':')
         if (cleaned.isBlank()) return null
         val parts = cleaned.split(':')
         if (parts.size !in 2..3) return null
         val values = parts.map { it.trim().toDoubleOrNull() ?: return null }
+        if (values.any { !it.isFinite() || it < 0 }) return null
         val seconds = if (values.size == 2) {
             if (values[1] >= 60.0) return null
             values[0] * 60.0 + values[1]
@@ -140,15 +190,15 @@ class ChapterRepository(private val localStore: LocalPodcastStore) {
     }
 
     suspend fun loadChapters(item: PodcastItem): List<EpisodeChapter> = withContext(Dispatchers.IO) {
-        synchronized(cache) { cache[item.id] }?.let { return@withContext it }
-
         val localChapters = localStore.chaptersForEpisode(item.id)
         if (localChapters.isNotEmpty()) {
-            synchronized(cache) { cache[item.id] = localChapters }
-            return@withContext localChapters
+            return@withContext ChapterParser.playableChapters(localChapters, item.duration)
         }
 
         if (item.chaptersUrl.startsWith("https://", ignoreCase = true)) {
+            synchronized(cache) { cache[item.chaptersUrl] }?.let {
+                return@withContext ChapterParser.playableChapters(it, item.duration)
+            }
             val fetched = runCatching {
                 val safeUrl = PublicSubtitleHttp.requirePublicHttps(item.chaptersUrl)
                 val body = PublicSubtitleHttp.readText(
@@ -159,15 +209,11 @@ class ChapterRepository(private val localStore: LocalPodcastStore) {
                 ChapterParser.parsePodcastIndexJson(body)
             }.getOrDefault(emptyList())
             if (fetched.isNotEmpty()) {
-                synchronized(cache) { cache[item.id] = fetched }
-                return@withContext fetched
+                synchronized(cache) { cache[item.chaptersUrl] = fetched }
+                return@withContext ChapterParser.playableChapters(fetched, item.duration)
             }
         }
 
-        val shownotes = ChapterParser.parseShownotesChapters(item.description, item.duration)
-        if (shownotes.isNotEmpty()) {
-            synchronized(cache) { cache[item.id] = shownotes }
-        }
-        shownotes
+        ChapterParser.parseShownotesChapters(item.description, item.duration)
     }
 }

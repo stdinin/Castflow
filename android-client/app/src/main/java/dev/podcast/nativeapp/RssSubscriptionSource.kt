@@ -17,6 +17,15 @@ internal fun rssSubscriptionKey(url: String): String {
     return if (canonical == justPodLeftRight) xyzLeftRight else canonical
 }
 
+internal fun catalogShowId(show: PodcastItem): String? {
+    if (show.type != "podcasts") return null
+    if (isAppleCatalogId(show.id)) return show.id
+    val uri = runCatching { URI(show.url) }.getOrNull() ?: return null
+    if (uri.scheme != "https" || uri.host != "podcasts.apple.com") return null
+    val segment = uri.path.trimEnd('/').substringAfterLast('/')
+    return segment.takeIf { it.startsWith("id") }?.drop(2)?.takeIf(::isAppleCatalogId)
+}
+
 internal class RssSubscriptionSource(private val api: Api) {
     suspend fun fetch(url: String, title: String = ""): ParsedRssFeed = withContext(Dispatchers.IO) {
         val feedUrl = try {

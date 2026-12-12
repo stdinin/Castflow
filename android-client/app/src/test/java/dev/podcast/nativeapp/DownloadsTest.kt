@@ -27,6 +27,12 @@ class DownloadsTest {
     }
 
     @Test
+    fun preservesShowNotesForOfflinePlayback() {
+        val episode = item.copy(description = "00:00 Intro\n02:00 Topic")
+        assertEquals(episode.description, downloadItem(item.id, downloadRecord(episode, 99)).description)
+    }
+
+    @Test
     fun legacyDownloadRecordWithoutShowIdRemainsReadable() {
         val legacy = org.json.JSONObject()
             .put("downloadId", 99)
