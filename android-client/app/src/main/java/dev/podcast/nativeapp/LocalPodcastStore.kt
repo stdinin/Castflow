@@ -68,8 +68,8 @@ class LocalPodcastStore(context: Context) {
         snapshot.rssSubscriptions.firstOrNull { it.show.id == showId }
 
     fun findRssByUrl(feedUrl: String): RssSubscription? {
-        val key = RssFeedParser.canonicalFeedUrl(feedUrl)
-        return snapshot.rssSubscriptions.firstOrNull { RssFeedParser.canonicalFeedUrl(it.feedUrl) == key }
+        val key = rssSubscriptionKey(feedUrl)
+        return snapshot.rssSubscriptions.firstOrNull { rssSubscriptionKey(it.feedUrl) == key }
     }
 
     fun isRssSubscribed(feedUrl: String): Boolean = findRssByUrl(feedUrl) != null
@@ -137,24 +137,13 @@ class LocalPodcastStore(context: Context) {
         }
 
     fun upsertRssSubscription(parsed: ParsedRssFeed, groupTag: String = "", nowMs: Long = System.currentTimeMillis()): RssSubscription {
-        val canonical = RssFeedParser.canonicalFeedUrl(parsed.feedUrl)
+        val key = rssSubscriptionKey(parsed.feedUrl)
+        fun matches(subscription: RssSubscription): Boolean =
+            rssSubscriptionKey(subscription.feedUrl) == key || subscription.show.id == parsed.show.id
         lateinit var saved: RssSubscription
-        mutate { current ->
-            val existing = current.rssSubscriptions.firstOrNull {
-                RssFeedParser.canonicalFeedUrl(it.feedUrl) == canonical || it.show.id == parsed.show.id
-            }
-            saved = RssSubscription(
-                feedUrl = parsed.feedUrl,
-                show = parsed.show,
-                episodes = parsed.episodes.take(MAX_EPISODES_PER_FEED),
-                chaptersByEpisodeId = parsed.chaptersByEpisodeId,
-                subscribedAtMs = existing?.subscribedAtMs ?: nowMs,
-                lastRefreshedMs = nowMs,
-                lastError = ""
-            )
-            val updatedList = listOf(saved) + current.rssSubscriptions.filterNot {
-                RssFeedParser.canonicalFeedUrl(it.feedUrl) == canonical || it.show.id == parsed.show.id
-            }
+        mutate(requireSaved = true) { current ->
+            saved = buildRssSubscription(parsed, current.rssSubscriptions.firstOrNull(::matches), nowMs)
+            val updatedList = listOf(saved) + current.rssSubscriptions.filterNot(::matches)
             val nextSettings = if (groupTag.isNotBlank()) {
                 val old = current.showSettings[saved.show.id] ?: ShowSettings(saved.show.id)
                 val nextTags = (old.tags + groupTag.trim()).distinct()
@@ -289,44 +278,61 @@ class LocalPodcastStore(context: Context) {
                 )
             }
         }
-        return entries.distinctBy { RssFeedParser.canonicalFeedUrl(it.xmlUrl) }
+        return entries.distinctBy { rssSubscriptionKey(it.xmlUrl) }
     }
 
-    private fun mutate(transform: (LocalLibrarySnapshot) -> LocalLibrarySnapshot) {
+    private fun mutate(requireSaved: Boolean = false, transform: (LocalLibrarySnapshot) -> LocalLibrarySnapshot) {
         synchronized(lock) {
             val next = transform(snapshot)
+            runCatching { saveToDisk(next) }.onFailure { if (requireSaved) throw it }
             snapshot = next
-            saveToDisk(next)
             _revision.value += 1
         }
     }
 
     private fun loadFromDisk(): LocalLibrarySnapshot = runCatching {
-        if (!storeFile.isFile || storeFile.length() > MAX_STORE_BYTES) return LocalLibrarySnapshot()
-        LocalLibraryCodec.decode(JSONObject(storeFile.readText(Charsets.UTF_8)))
+        val json = AtomicFile(storeFile).openRead().bufferedReader(Charsets.UTF_8).use { it.readText() }
+        LocalLibraryCodec.decode(JSONObject(json))
     }.getOrDefault(LocalLibrarySnapshot())
 
     private fun saveToDisk(data: LocalLibrarySnapshot) {
-        runCatching {
-            val bytes = LocalLibraryCodec.encode(data).toString().toByteArray(Charsets.UTF_8)
-            val atomic = AtomicFile(storeFile)
-            val stream = atomic.startWrite()
-            try {
-                stream.write(bytes)
-                atomic.finishWrite(stream)
-            } catch (e: Exception) {
-                atomic.failWrite(stream)
-                throw e
-            }
+        val bytes = LocalLibraryCodec.encode(data).toString().toByteArray(Charsets.UTF_8)
+        val atomic = AtomicFile(storeFile)
+        val stream = atomic.startWrite()
+        try {
+            stream.write(bytes)
+            atomic.finishWrite(stream)
+        } catch (e: Exception) {
+            atomic.failWrite(stream)
+            throw e
         }
     }
 
     companion object {
-        private const val MAX_EPISODES_PER_FEED = 150
         private const val MAX_HISTORY_ITEMS = 200
         private const val MAX_SEARCH_HISTORY = 12
-        private const val MAX_STORE_BYTES = 16 * 1024 * 1024
     }
+}
+
+internal fun buildRssSubscription(parsed: ParsedRssFeed, existing: RssSubscription?, nowMs: Long): RssSubscription {
+    val showId = existing?.show?.id ?: parsed.show.id
+    val feedUrl = existing?.feedUrl ?: parsed.feedUrl
+    val chapters = mutableMapOf<String, List<EpisodeChapter>>()
+    val episodes = parsed.episodes.distinctBy { it.id }.map { episode ->
+        val id = if (showId == parsed.show.id) episode.id else {
+            RssFeedParser.episodeIdFor(showId, episode.guid, episode.audio, episode.title)
+        }
+        parsed.chaptersByEpisodeId[episode.id]?.let { chapters[id] = it }
+        episode.copy(id = id, showId = showId, feedUrl = feedUrl)
+    }
+    return RssSubscription(
+        feedUrl = feedUrl,
+        show = parsed.show.copy(id = showId, showId = showId, feedUrl = feedUrl),
+        episodes = episodes,
+        chaptersByEpisodeId = chapters,
+        subscribedAtMs = existing?.subscribedAtMs ?: nowMs,
+        lastRefreshedMs = nowMs
+    )
 }
 
 internal object LocalLibraryCodec {

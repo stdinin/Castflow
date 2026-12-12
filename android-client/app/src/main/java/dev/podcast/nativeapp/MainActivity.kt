@@ -47,6 +47,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -54,6 +56,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -335,7 +338,7 @@ class MainActivity : ComponentActivity() {
         viewModel.messages.collect { message -> snackbar.showLocalizedSnackbar(message) }
     }
     var pendingPlayback by remember { mutableStateOf<PodcastItem?>(null) }
-    val playbackRequest by viewModel.playbackRequest.collectAsStateWithLifecycle()
+    val playbackRequests = viewModel.playbackRequest
     var playing by remember { mutableStateOf(false) }
     var buffering by remember { mutableStateOf(false) }
     fun syncController(p: Player?) {
@@ -393,15 +396,16 @@ class MainActivity : ComponentActivity() {
         searchCategory = searchCategory,
         submittedQuery = submittedQuery
     )
-    val pageKey = pageKey(pageRootKey, tab, query, submittedQuery)
+    val pageKey = pageKey(pageRootKey, uiState)
     val searchRoot = if (tab == "搜索" && detail == null && browseCategory == null) pageRootKey else null
-    val pageRows = rows
-    val pageShelves = shelves
-    val pageCategories = categories
-    val pageHomeWarning = homeWarning
-    val pageHasMore = uiState.hasMore
-    val pageLoading = loading
-    val pageError = error
+    val pageReady = uiState.pageKey == pageKey
+    val pageRows = if (pageReady) rows else emptyList()
+    val pageShelves = if (pageReady) shelves else emptyList()
+    val pageCategories = if (pageReady) categories else emptyList()
+    val pageHomeWarning = if (pageReady) homeWarning else ""
+    val pageHasMore = pageReady && uiState.hasMore
+    val pageLoading = !pageReady || loading
+    val pageError = error.takeIf { pageReady }
     val pageEntranceOffset = with(LocalDensity.current) {
         if (detail != null || browseCategory != null) 6.dp.toPx() else 0f
     }
@@ -420,6 +424,22 @@ class MainActivity : ComponentActivity() {
         }, context.mainExecutor)
         onDispose { disposed = true; MediaController.releaseFuture(future) }
     }
+    fun togglePlayback() {
+        val controller = player ?: return
+        when {
+            controller.playbackState == Player.STATE_ENDED -> {
+                controller.seekToDefaultPosition()
+                controller.play()
+            }
+            controller.playbackState == Player.STATE_IDLE -> {
+                controller.prepare()
+                controller.play()
+            }
+            controller.playWhenReady -> controller.pause()
+            else -> controller.play()
+        }
+    }
+
     fun play(
         item: PodcastItem,
         enqueue: Boolean = false,
@@ -428,19 +448,19 @@ class MainActivity : ComponentActivity() {
         queueItems: List<PodcastItem> = emptyList()
     ) {
         val queueOnly = enqueue || playNext
-        val request = if (queueOnly) playbackRequest else viewModel.newPlaybackRequest()
+        val request = if (queueOnly) playbackRequests.value else viewModel.newPlaybackRequest()
         if (!queueOnly) pendingPlayback = item
         scope.launch {
             try {
                 val ep = kotlinx.coroutines.withTimeout(30000) { viewModel.resolveLocalOrRemoteAudio(item) }
-                if (!queueOnly && request != playbackRequest) return@launch
+                if (!queueOnly && request != playbackRequests.value) return@launch
                 if (ep.audio.isBlank()) {
-                    if (!queueOnly && request == playbackRequest) pendingPlayback = null
+                    if (!queueOnly) pendingPlayback = null
                     snackbar.showLocalizedSnackbar("本单集未提供可用的公开音频")
                     return@launch
                 }
                 val controller = player ?: run {
-                    if (!queueOnly && request == playbackRequest) pendingPlayback = null
+                    if (!queueOnly) pendingPlayback = null
                     snackbar.showLocalizedSnackbar("播放器正在连接，请重试")
                     return@launch
                 }
@@ -468,7 +488,7 @@ class MainActivity : ComponentActivity() {
                 val resume = startAtMs ?: kotlinx.coroutines.withTimeout(30000) {
                     progress.resume(ep.id, api, signedIn)
                 }
-                if (request != playbackRequest) return@launch
+                if (request != playbackRequests.value) return@launch
                 current = ep
                 val contextualQueue = if (queueItems.none { it.id == ep.id } && ep.showId.isNotBlank()) {
                     try {
@@ -485,7 +505,7 @@ class MainActivity : ComponentActivity() {
                         emptyList()
                     }
                 } else queueItems
-                if (request != playbackRequest) return@launch
+                if (request != playbackRequests.value) return@launch
                 val playbackQueue = buildPlaybackQueue(ep, contextualQueue)
                 val currentIndex = playbackQueue.indexOfFirst { it.id == ep.id }.coerceAtLeast(0)
                 controller.setMediaItems(playbackQueue.map(::media), currentIndex, resume)
@@ -497,15 +517,15 @@ class MainActivity : ComponentActivity() {
                 controller.play()
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException && e !is kotlinx.coroutines.TimeoutCancellationException) throw e
-                if (!queueOnly && request == playbackRequest) pendingPlayback = null
-                if (queueOnly || request == playbackRequest) {
+                if (!queueOnly && request == playbackRequests.value) pendingPlayback = null
+                if (queueOnly || request == playbackRequests.value) {
                     snackbar.showLocalizedSnackbar(
                         if (e is kotlinx.coroutines.TimeoutCancellationException) "音频加载超时，请重试"
                         else e.message ?: "无法播放"
                     )
                 }
             } finally {
-                if (!queueOnly && request == playbackRequest) pendingPlayback = null
+                if (!queueOnly && request == playbackRequests.value) pendingPlayback = null
             }
         }
     }
@@ -556,7 +576,8 @@ class MainActivity : ComponentActivity() {
         var searchHeaderOffsetPx by remember { mutableIntStateOf(0) }
         var lastSearchSubmittedQuery by remember { mutableStateOf("") }
         var pendingCategorySwitchAnimation by remember { mutableStateOf(false) }
-        val carriedSearchOffsetPx = remember(pageMotionKey) {
+        val pageSearchTerm = submittedQuery.takeIf { searchRoot != null }
+        val carriedSearchOffsetPx = remember(pageMotionKey, pageSearchTerm) {
             val offset = if (showSearchCategories) {
                 searchCategoryInitialScrollOffset(
                     previousQuery = lastSearchSubmittedQuery,
@@ -578,7 +599,7 @@ class MainActivity : ComponentActivity() {
             label = "chartSegmentSelection"
         )
         Box(Modifier.fillMaxSize()) {
-        key(pageMotionKey) {
+        key(pageMotionKey, pageSearchTerm) {
         val pageMotion = remember { androidx.compose.animation.core.Animatable(0f) }
         LaunchedEffect(Unit) { pageMotion.animateTo(1f, MotionTokens.page()) }
         val savedPosition = if (showSearchCategories) null else PageMemory.positions[pageKey]
@@ -749,6 +770,9 @@ class MainActivity : ComponentActivity() {
             }
             if (detail != null) item(key = "show-detail-header") {
                 val show = detail ?: return@item
+                val latestEpisode = remember(pageRows) {
+                    pageRows.filter { it.type == "podcast-episodes" }.maxByOrNull { it.pubDateMs }
+                }
                 val isPinned = remember(effectiveLayoutRevision, show.id) {
                     libraryPreferences.pins().any { it.id == show.id }
                 }
@@ -770,8 +794,8 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                         SoftFilledButton(
-                            onClick = { displayedRows.firstOrNull()?.let { play(it, queueItems = displayedRows) } },
-                            enabled = displayedRows.isNotEmpty() && displayedRows.first().type == "podcast-episodes",
+                            onClick = { latestEpisode?.let { play(it, queueItems = pageRows) } },
+                            enabled = latestEpisode != null,
                             modifier = Modifier.weight(1f).height(50.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = ink, contentColor = bg)
                         ) {
@@ -966,7 +990,8 @@ class MainActivity : ComponentActivity() {
                         LocalizedText(
                             when {
                                 tab == "资料库" && section != "下载" && !signedIn -> "订阅 RSS 播客，或登录 Apple 播客同步资料库"
-                                tab == "搜索" -> "搜索你感兴趣的声音"
+                                showSearchCategories -> if (searchCategory == "节目") "没有找到匹配的节目" else "没有找到匹配的单集"
+                                searchRoot != null -> "搜索你感兴趣的声音"
                                 else -> "这里暂时没有内容"
                             },
                             color = colors.secondaryText
@@ -1135,12 +1160,25 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
-                        if (item.type != "podcasts") SoftIconButton(onClick = { play(item, queueItems = if(detail != null) displayedRows else emptyList()) }) {
-                            LocalizedIcon(
-                                if (isPlayed) Icons.Rounded.CheckCircle else Icons.Rounded.PlayCircle,
-                                "播放",
-                                tint = if (isPlayed) secondaryInk else if (detail != null) ink else MaterialTheme.colorScheme.primary
-                            )
+                        if (item.type != "podcasts") {
+                            val currentEpisode = current?.id == item.id && pendingPlayback == null
+                            val isPlayingEpisode = currentEpisode && playing
+                            val isLoadingEpisode = pendingPlayback?.id == item.id || (currentEpisode && buffering)
+                            val controlColor = if (detail != null) ink else colors.accent
+                            SoftIconButton(
+                                enabled = !isLoadingEpisode,
+                                onClick = {
+                                    if (currentEpisode) togglePlayback()
+                                    else play(item, queueItems = if (detail != null) displayedRows else emptyList())
+                                }
+                            ) {
+                                if (isLoadingEpisode) PlaybackLoading(24.dp, controlColor)
+                                else LocalizedIcon(
+                                    if (isPlayingEpisode) Icons.Rounded.PauseCircle else Icons.Rounded.PlayCircle,
+                                    if (isPlayingEpisode) "暂停" else "播放",
+                                    tint = controlColor
+                                )
+                            }
                         }
                         if(item.type != "podcasts") Box {
                             var actions by remember(item.id) { mutableStateOf(false) }
@@ -1282,15 +1320,7 @@ class MainActivity : ComponentActivity() {
                     fullPlayer = true
                 }
             },
-            onToggle = {
-                player?.run {
-                    if (playWhenReady) pause()
-                    else {
-                        if (playbackState == androidx.media3.common.Player.STATE_IDLE) prepare()
-                        play()
-                    }
-                }
-            },
+            onToggle = ::togglePlayback,
             onNext = { player?.seekToNextMediaItem() },
             onPlayerBounds = { if (!fullPlayer) miniPlayerBounds = it },
             onCoverBounds = { if (!fullPlayer) miniPlayerCoverBounds = it }
@@ -1390,7 +1420,7 @@ class MainActivity : ComponentActivity() {
                 fullPlayer = false
                 playerExpandProgress.floatValue = 0f
             },
-            onToggle = { player?.run { if(playWhenReady) pause() else { if(playbackState == androidx.media3.common.Player.STATE_IDLE) prepare(); play() } } },
+            onToggle = ::togglePlayback,
             onNext = { player?.seekToNextMediaItem() },
             onSeek = { player?.seekTo(it) },
             onSpeed = { player?.setPlaybackSpeed(it); PlaybackService.active?.setTemporarySpeed(it) },
@@ -1463,7 +1493,7 @@ class MainActivity : ComponentActivity() {
     }
     if (opmlSheet) {
         val subscribedUrls = remember(localRevision) {
-            localSnapshot.rssSubscriptions.map { RssFeedParser.canonicalFeedUrl(it.feedUrl) }.toSet()
+            localSnapshot.rssSubscriptions.map { rssSubscriptionKey(it.feedUrl) }.toSet()
         }
         OpmlImportSheet(
             state = opmlImport,
@@ -1471,10 +1501,12 @@ class MainActivity : ComponentActivity() {
             onPickFile = { opmlOpenLauncher.launch(arrayOf("*/*")) },
             onExportOpml = { opmlExportLauncher.launch("castflow-subscriptions.opml") },
             onImportSelected = viewModel::importOpmlEntries,
-            onDismiss = {
-                viewModel.clearOpmlImport()
+            onRetryFailures = viewModel::retryOpmlFailures,
+            onViewShows = {
                 opmlSheet = false
-            }
+                viewModel.selectTab("资料库")
+            },
+            onDismiss = { opmlSheet = false }
         )
     }
     showSettingsTarget?.let { targetShow ->
@@ -1615,6 +1647,13 @@ private fun GlassSearchField(
 ) {
     val colors = CastflowTokens.colors
     val keyboard = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    val focusRequester = remember { FocusRequester() }
+    fun submit() {
+        keyboard?.hide()
+        focusManager.clearFocus()
+        onSearch()
+    }
     val progress = compactProgress.coerceIn(0f, 1f)
     val fieldHeight = lerp(56.dp, 40.dp, progress)
     val fieldTop = lerp(expandedTop, compactTop, progress)
@@ -1632,29 +1671,26 @@ private fun GlassSearchField(
             BasicTextField(
                 value = query,
                 onValueChange = onQueryChange,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxSize().focusRequester(focusRequester),
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = {
-                    keyboard?.hide()
-                    onSearch()
-                }),
+                keyboardActions = KeyboardActions(onSearch = { submit() }),
                 textStyle = TextStyle(color = colors.text, fontSize = 16.sp, lineHeight = 20.sp),
                 cursorBrush = SolidColor(colors.accent),
                 decorationBox = { innerTextField ->
                     Row(
                         Modifier
                             .fillMaxSize()
-                            .padding(horizontal = 16.dp),
+                            .padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        LocalizedIcon(
-                            Icons.Rounded.Search,
-                            null,
-                            Modifier.size(22.dp),
-                            tint = colors.text.copy(alpha = .82f)
-                        )
-                        Spacer(Modifier.width(12.dp))
+                        SoftIconButton(
+                            onClick = { if (query.isBlank()) focusRequester.requestFocus() else submit() },
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            LocalizedIcon(Icons.Rounded.Search, "搜索", Modifier.size(22.dp), tint = colors.text.copy(alpha = .82f))
+                        }
+                        Spacer(Modifier.width(4.dp))
                         Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                             if (query.isEmpty()) {
                                 LocalizedText(

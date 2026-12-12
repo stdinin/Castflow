@@ -12,6 +12,7 @@ import org.json.JSONArray
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URLEncoder
+import java.util.Base64
 
 private val numericId = Regex("\\d+")
 
@@ -242,7 +243,10 @@ class Api(
     }
     @Synchronized private fun ensureBearer(force: Boolean = false) {
         if (!force && bearer.isNotEmpty()) {
-            val expiry = runCatching { JSONObject(String(android.util.Base64.decode(bearer.split('.')[1], android.util.Base64.URL_SAFE))).optLong("exp") }.getOrDefault(0)
+            val expiry = runCatching {
+                val payload = Base64.getUrlDecoder().decode(bearer.split('.')[1])
+                JSONObject(payload.toString(Charsets.UTF_8)).optLong("exp")
+            }.getOrDefault(0)
             if (expiry > System.currentTimeMillis() / 1000 + 60) return
         }
         bearerLoader?.let {
@@ -338,6 +342,27 @@ class Api(
     }
     suspend fun library(path: String): PageResult<PodcastItem> = page(request("/v1/me/$path?limit=30", true))
     suspend fun episodes(id: String): PageResult<PodcastItem> = page(request("/v1/catalog/$storefront/podcasts/$id?include=episodes").optJSONArray("data")?.optJSONObject(0)?.optJSONObject("relationships")?.optJSONObject("episodes") ?: JSONObject())
+    internal suspend fun publicPodcastEpisodes(id: String, region: String): List<PodcastItem> {
+        require(isAppleCatalogId(id) && region.matches(Regex("[a-z]{2}")))
+        val route = "/v1/catalog/$region/podcasts/$id/episodes"
+        val visited = mutableSetOf<String>()
+        var cursor: String? = "$route?limit=100"
+        val episodes = mutableListOf<PodcastItem>()
+        while (cursor != null) {
+            check(visited.add(cursor)) { "The podcast catalog returned a repeated cursor" }
+            val result = page(request(cursor))
+            episodes.addAll(result.items)
+            cursor = result.cursors.firstOrNull()?.let {
+                val uri = URI(it)
+                require(uri.host == null || (uri.scheme == "https" && uri.host == "amp-api.podcasts.apple.com"))
+                require(uri.rawPath == route)
+                val query = uri.rawQuery.orEmpty()
+                val limit = if (query.split('&').any { parameter -> parameter.startsWith("limit=") }) "" else "&limit=100"
+                "$route?$query$limit"
+            }
+        }
+        return episodes
+    }
     suspend fun episode(id: String): PodcastItem = request("/v1/catalog/$storefront/podcast-episodes/$id?extend=feedUrl").getJSONArray("data").getJSONObject(0).item()
     suspend fun update(item: PodcastItem, add: Boolean) {
         require(item.id.matches(numericId))

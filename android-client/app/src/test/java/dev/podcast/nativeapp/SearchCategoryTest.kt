@@ -47,7 +47,7 @@ class SearchCategoryTest {
     }
 
     @Test
-    fun editingASubmittedSearchInvalidatesTheOldResultsUntilSubmittedAgain() {
+    fun editingASubmittedSearchKeepsTheOldResultsUntilSubmissionOrClearing() {
         val submitted = CastflowUiState(
             tab = "搜索",
             query = "abc",
@@ -66,8 +66,13 @@ class SearchCategoryTest {
             )
         )
         val editing = searchInputChanged(submitted, "abcd")
-        assertEquals("", editing.submittedQuery)
-        assertEquals(emptyList<PodcastItem>(), editing.rows)
+        assertEquals("abcd", editing.query)
+        assertEquals("abc", editing.submittedQuery)
+        assertEquals(submitted.rows, editing.rows)
+
+        val cleared = searchInputChanged(editing, "")
+        assertEquals("", cleared.submittedQuery)
+        assertEquals(emptyList<PodcastItem>(), cleared.rows)
     }
 
     @Test
@@ -81,6 +86,8 @@ class SearchCategoryTest {
         assertEquals("zh/搜索/概览/null/null/单集", episodesRoot)
         assertEquals("zh/搜索/概览/123/null", detailRoot)
         assertEquals("zh/搜索/概览/null/null", landingRoot)
-        assertEquals("zh/搜索/概览/null/null/节目/abc", pageKey(showsRoot, "搜索", "typing", "abc"))
+        val search = CastflowUiState(tab = "搜索", query = "typing", submittedQuery = "abc")
+        assertEquals("zh/搜索/概览/null/null/节目/abc", pageKey(showsRoot, search))
+        assertEquals("zh/主页/概览/null/null/", pageKey("zh/主页/概览/null/null", search.copy(tab = "主页")))
     }
 }

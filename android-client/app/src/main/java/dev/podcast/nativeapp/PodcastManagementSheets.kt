@@ -56,6 +56,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -332,17 +333,19 @@ fun OpmlImportSheet(
     onPickFile: () -> Unit,
     onExportOpml: () -> Unit,
     onImportSelected: (List<OpmlEntry>) -> Unit,
+    onRetryFailures: () -> Unit,
+    onViewShows: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val colors = CastflowTokens.colors
     val selectedFlags = remember(state.entries) {
         mutableStateListOf<Boolean>().apply {
-            state.entries.forEach { entry ->
-                add(RssFeedParser.canonicalFeedUrl(entry.xmlUrl) !in subscribedUrls)
-            }
+            state.entries.forEach { add(true) }
         }
     }
-    val selectedEntries = state.entries.filterIndexed { index, _ -> selectedFlags.getOrNull(index) == true }
+    val selectedEntries = state.entries.filterIndexed { index, entry ->
+        selectedFlags.getOrNull(index) == true && entry.xmlUrl !in state.results
+    }
     val allSelected = selectedFlags.isNotEmpty() && selectedFlags.all { it }
 
     SoftSheet(onDismissRequest = onDismiss) {
@@ -362,14 +365,10 @@ fun OpmlImportSheet(
                 ) {
                     LocalizedText("选择 OPML 文件")
                 }
-                Box(
-                    Modifier
-                        .height(48.dp)
-                        .clip(RoundedCornerShape(24.dp))
-                        .background(colors.muted)
-                        .glassTap(onExportOpml)
-                        .padding(horizontal = 16.dp),
-                    contentAlignment = Alignment.Center
+                SoftTextButton(
+                    onClick = onExportOpml,
+                    enabled = !state.importing,
+                    modifier = Modifier.height(48.dp).background(colors.muted, RoundedCornerShape(24.dp))
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         LocalizedIcon(Icons.Rounded.FileUpload, null, Modifier.size(18.dp), tint = colors.accent)
@@ -393,30 +392,40 @@ fun OpmlImportSheet(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     LocalizedText(
-                        if (state.importing) "正在导入 OPML 订阅" else "OPML 导入完成",
+                        when {
+                            state.importing -> "正在导入 OPML 订阅"
+                            state.successCount == 0 -> "OPML 导入失败"
+                            state.failedCount > 0 -> "部分订阅源导入失败"
+                            else -> "OPML 导入完成"
+                        },
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        "${state.completedCount}/${state.totalCount} (OK ${state.successCount}, ERR ${state.failedCount})",
+                        stringResource(R.string.opml_import_progress, state.completedCount, state.totalCount, state.successCount, state.failedCount),
                         color = colors.secondaryText,
                         fontSize = 13.sp
                     )
-                    LinearProgressIndicator(
-                        progress = { fraction.coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxWidth(),
-                        color = colors.accent,
-                        trackColor = colors.accentContainer
-                    )
+                    if (state.importing) {
+                        LinearProgressIndicator(
+                            progress = { fraction.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = colors.accent,
+                            trackColor = colors.accentContainer
+                        )
+                    }
                 }
             }
 
             if (state.entries.isNotEmpty()) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     LocalizedText("共发现 ${state.entries.size} 个订阅源", Modifier.weight(1f), color = colors.secondaryText, fontSize = 13.sp)
-                    SoftTextButton(onClick = {
-                        val next = !allSelected
-                        for (i in selectedFlags.indices) selectedFlags[i] = next
-                    }) {
+                    SoftTextButton(
+                        enabled = !state.importing,
+                        onClick = {
+                            val next = !allSelected
+                            for (i in selectedFlags.indices) selectedFlags[i] = next
+                        }
+                    ) {
                         LocalizedText(if (allSelected) "取消全选" else "全选", fontSize = 13.sp)
                     }
                 }
@@ -425,40 +434,63 @@ fun OpmlImportSheet(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     itemsIndexed(state.entries, key = { index, item -> "${item.xmlUrl}:$index" }) { index, entry ->
-                        val exists = RssFeedParser.canonicalFeedUrl(entry.xmlUrl) in subscribedUrls
+                        val exists = rssSubscriptionKey(entry.xmlUrl) in subscribedUrls
                         val checked = selectedFlags.getOrNull(index) == true
+                        val result = state.results[entry.xmlUrl]
+                        val rowAction = if (state.importing) Modifier else Modifier.glassTap { selectedFlags[index] = !checked }
                         Row(
-                            Modifier
+                            rowAction
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(colors.muted)
-                                .glassTap { if (index in selectedFlags.indices) selectedFlags[index] = !checked }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Checkbox(
                                 checked = checked,
-                                onCheckedChange = { if (index in selectedFlags.indices) selectedFlags[index] = it }
+                                enabled = !state.importing,
+                                onCheckedChange = { selectedFlags[index] = it }
                             )
                             Column(Modifier.weight(1f).padding(start = 6.dp)) {
                                 Text(entry.title, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 val detailLine = listOfNotNull(
                                     entry.group.takeIf(String::isNotBlank),
-                                    if (exists) localizedString("已订阅") else null
+                                    when {
+                                        result?.error != null -> localizedString(result.error)
+                                        result != null -> localizedString("${result.episodeCount} 集单集")
+                                        exists -> localizedString("已订阅，导入时更新")
+                                        else -> null
+                                    }
                                 ).joinToString(" · ")
                                 if (detailLine.isNotBlank()) {
-                                    Text(detailLine, fontSize = 12.sp, color = if (exists) colors.accent else colors.secondaryText)
+                                    Text(
+                                        detailLine,
+                                        fontSize = 12.sp,
+                                        color = if (result?.error != null) colors.error else colors.secondaryText
+                                    )
                                 }
                             }
                         }
                     }
                 }
-                SoftFilledButton(
-                    onClick = { onImportSelected(selectedEntries) },
-                    enabled = selectedEntries.isNotEmpty() && !state.importing,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    LocalizedText("导入所选订阅")
+                if (state.finished && state.successCount > 0) {
+                    SoftFilledButton(onClick = onViewShows, modifier = Modifier.fillMaxWidth()) {
+                        LocalizedText("查看导入的节目")
+                    }
+                }
+                if (state.finished && state.failedCount > 0) {
+                    SoftTextButton(onClick = onRetryFailures, modifier = Modifier.fillMaxWidth()) {
+                        LocalizedText("重试失败的订阅")
+                    }
+                }
+                if (!state.finished || selectedEntries.isNotEmpty()) {
+                    SoftFilledButton(
+                        onClick = { onImportSelected(selectedEntries) },
+                        enabled = selectedEntries.isNotEmpty() && !state.importing,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        LocalizedText("导入所选订阅")
+                    }
                 }
             }
             Spacer(Modifier.height(6.dp))
