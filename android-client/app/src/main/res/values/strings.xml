@@ -449,4 +449,23 @@
     <string name="enh_fmt_opml_found">Found %s feeds</string>
     <string name="enh_fmt_rss_count">%s RSS feeds subscribed</string>
     <string name="enh_fmt_storage_used">%s used</string>
+    <string name="opml_import_progress">Processed %1$d/%2$d · Imported %3$d · Failed %4$d</string>
+    <string name="opml_import_partial">Some subscriptions could not be imported</string>
+    <string name="opml_retry_failures">Retry Failed Subscriptions</string>
+    <string name="opml_view_imported_shows">View Imported Shows</string>
+    <string name="opml_update_existing_feed">Subscribed · updates on import</string>
+    <string name="rss_invalid_address">Invalid RSS subscription address</string>
+    <string name="rss_read_failed">Could not read the RSS feed</string>
+    <string name="rss_and_catalog_failed">Could not load from the RSS feed or the podcast catalog</string>
+    <string name="rss_save_failed">Could not save the subscription</string>
+    <string name="search_no_matching_shows">No matching shows</string>
+    <string name="search_no_matching_episodes">No matching episodes</string>
+    <string name="player_open_show">Open show</string>
+    <string name="player_chapters_notes">Chapters and show notes</string>
+    <string name="player_notes">Show notes</string>
+    <string name="player_no_notes">No notes provided for this episode</string>
+    <string name="player_less_chapters">Collapse chapters</string>
+    <string name="player_all_chapters">Show all chapters (%1$d)</string>
+    <string name="player_time_jump">Jump by time</string>
+    <string name="player_current_chapter">Current chapter</string>
 </resources>

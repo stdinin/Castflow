@@ -449,4 +449,23 @@
     <string name="enh_fmt_opml_found">共發現 %s 個訂閱來源</string>
     <string name="enh_fmt_rss_count">已訂閱 %s 個 RSS 來源</string>
     <string name="enh_fmt_storage_used">已佔用 %s</string>
+    <string name="opml_import_progress">已處理 %1$d/%2$d 個 · 匯入 %3$d 個 · 失敗 %4$d 個</string>
+    <string name="opml_import_partial">部分訂閱源匯入失敗</string>
+    <string name="opml_retry_failures">重試失敗的訂閱</string>
+    <string name="opml_view_imported_shows">查看匯入的節目</string>
+    <string name="opml_update_existing_feed">已訂閱，匯入時更新</string>
+    <string name="rss_invalid_address">無效的 RSS 訂閱位址</string>
+    <string name="rss_read_failed">無法讀取 RSS 訂閱源</string>
+    <string name="rss_and_catalog_failed">RSS 與 Podcast 目錄皆無法載入</string>
+    <string name="rss_save_failed">無法儲存訂閱</string>
+    <string name="search_no_matching_shows">沒有找到相符的節目</string>
+    <string name="search_no_matching_episodes">沒有找到相符的單集</string>
+    <string name="player_open_show">進入節目</string>
+    <string name="player_chapters_notes">章節與簡介</string>
+    <string name="player_notes">本集簡介</string>
+    <string name="player_no_notes">本集暫無簡介</string>
+    <string name="player_less_chapters">收起章節</string>
+    <string name="player_all_chapters">查看全部 %1$d 個章節</string>
+    <string name="player_time_jump">按時間跳轉</string>
+    <string name="player_current_chapter">目前章節</string>
 </resources>

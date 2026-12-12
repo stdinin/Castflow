@@ -17,6 +17,7 @@ class CastflowGraph private constructor(context: Context) {
     val localStore = LocalPodcastStore(appContext)
     val chapters = ChapterRepository(localStore)
     val api = Api(::mediaUserToken)
+    internal val rssSource = RssSubscriptionSource(api)
     val subtitles = SubtitleManager(appContext, api)
 
     internal fun mediaUserToken(): String? =

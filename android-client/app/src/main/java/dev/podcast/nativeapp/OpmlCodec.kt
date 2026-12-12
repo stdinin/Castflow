@@ -45,7 +45,7 @@ object OpmlCodec {
                     .ifBlank { attrIgnoreCase(node, "text").trim() }
                 val htmlUrl = attrIgnoreCase(node, "htmlUrl").trim()
                 if (xmlUrl.isNotBlank()) {
-                    val key = RssFeedParser.canonicalFeedUrl(xmlUrl)
+                    val key = rssSubscriptionKey(xmlUrl)
                     seen.putIfAbsent(
                         key,
                         OpmlEntry(
@@ -73,7 +73,7 @@ object OpmlCodec {
     ): String {
         val unique = entries
             .filter { it.xmlUrl.isNotBlank() }
-            .distinctBy { RssFeedParser.canonicalFeedUrl(it.xmlUrl) }
+            .distinctBy { rssSubscriptionKey(it.xmlUrl) }
         val dateString = createdAt.format(DateTimeFormatter.RFC_1123_DATE_TIME)
         val ungrouped = unique.filter { it.group.isBlank() }
         val grouped = unique.filter { it.group.isNotBlank() }.groupBy { it.group.trim() }

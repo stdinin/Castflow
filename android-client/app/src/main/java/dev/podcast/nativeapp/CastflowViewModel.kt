@@ -8,6 +8,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -16,6 +17,8 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 data class CastflowUiState(
@@ -48,14 +51,18 @@ sealed interface RssPreviewState {
 
 data class OpmlImportUiState(
     val entries: List<OpmlEntry> = emptyList(),
+    val results: Map<String, OpmlImportResult> = emptyMap(),
     val importing: Boolean = false,
-    val completedCount: Int = 0,
     val totalCount: Int = 0,
-    val successCount: Int = 0,
-    val failedCount: Int = 0,
     val finished: Boolean = false,
     val error: String? = null
-)
+) {
+    val completedCount: Int get() = results.size
+    val successCount: Int get() = results.values.count { it.error == null }
+    val failedCount: Int get() = completedCount - successCount
+}
+
+data class OpmlImportResult(val episodeCount: Int = 0, val error: String? = null)
 
 class CastflowViewModel(application: Application) : AndroidViewModel(application) {
     private val graph = CastflowGraph.get(application)
@@ -103,6 +110,7 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
 
     private var loadJob: Job? = null
     private var paginationJob: Job? = null
+    private var loadOpmlJob: Job? = null
     private var loadGeneration = 0
     private var handledRefresh = -1
     private var foreground = true
@@ -163,19 +171,17 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun updateQuery(query: String) {
-        loadJob?.cancel()
-        loadGeneration++
-        val showLanding = query.isBlank()
+        val showLanding = query.isBlank() && _state.value.submittedQuery.isNotBlank()
         _state.update { searchInputChanged(it, query) }
         if (showLanding) requestLoad()
     }
 
     fun submitSearch(overrideQuery: String? = null) {
         val submitted = (overrideQuery ?: _state.value.query).trim()
-        if (submitted.isBlank() &&
-            _state.value.submittedQuery.isBlank() &&
-            _state.value.categories.isNotEmpty()
-        ) {
+        val current = _state.value
+        if (submitted == current.submittedQuery) {
+            _state.update { it.copy(query = submitted) }
+            if (current.error != null) refresh()
             return
         }
         if (submitted.isNotBlank() && !looksLikeFeedUrl(submitted)) {
@@ -202,7 +208,7 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun openDetail(item: PodcastItem) {
-        _state.update { it.copy(detail = item, browseCategory = null) }
+        _state.update { it.copy(detail = item) }
         requestLoad()
     }
 
@@ -358,7 +364,8 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             _rssPreview.value = RssPreviewState.Loading
             runCatching {
-                withContext(Dispatchers.IO) { RssFeedHttp.fetchAndParse(rawUrl) }
+                val knownTitle = localStore.findRssByUrl(rawUrl)?.show?.title.orEmpty()
+                graph.rssSource.fetch(rawUrl, knownTitle)
             }.onSuccess { parsed ->
                 _rssPreview.value = RssPreviewState.Ready(
                     feed = parsed,
@@ -378,12 +385,18 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
     fun subscribeRssPreview(groupTag: String = "") {
         val ready = _rssPreview.value as? RssPreviewState.Ready ?: return
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                localStore.upsertRssSubscription(ready.feed, groupTag = groupTag)
+            try {
+                withContext(Dispatchers.IO) {
+                    localStore.upsertRssSubscription(ready.feed, groupTag = groupTag)
+                }
+                _rssPreview.value = RssPreviewState.Idle
+                _messages.emit("已订阅播客")
+                refresh()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                _messages.emit("无法保存订阅")
             }
-            _rssPreview.value = RssPreviewState.Idle
-            _messages.emit("已订阅播客")
-            refresh()
         }
     }
 
@@ -392,7 +405,7 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             _refreshingRss.value = true
             runCatching {
-                val parsed = withContext(Dispatchers.IO) { RssFeedHttp.fetchAndParse(sub.feedUrl) }
+                val parsed = graph.rssSource.fetch(sub.feedUrl, sub.show.title)
                 withContext(Dispatchers.IO) { localStore.upsertRssSubscription(parsed) }
                 _messages.emit("订阅源已更新")
                 refresh()
@@ -420,10 +433,11 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
             withContext(Dispatchers.IO) {
                 subs.forEach { sub ->
                     runCatching {
-                        val parsed = RssFeedHttp.fetchAndParse(sub.feedUrl)
+                        val parsed = graph.rssSource.fetch(sub.feedUrl, sub.show.title)
                         localStore.upsertRssSubscription(parsed)
                         updated++
                     }.onFailure { err ->
+                        if (err is CancellationException) throw err
                         failed++
                         localStore.recordRssRefreshError(sub.show.id, err.message ?: "刷新失败")
                     }
@@ -436,7 +450,10 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun loadOpmlText(xml: String) {
-        viewModelScope.launch {
+        if (_opmlImport.value.importing) return
+        loadOpmlJob?.cancel()
+        _opmlImport.value = OpmlImportUiState()
+        loadOpmlJob = viewModelScope.launch {
             runCatching { withContext(Dispatchers.Default) { OpmlCodec.parse(xml) } }
                 .onSuccess { entries ->
                     if (entries.isEmpty()) {
@@ -446,49 +463,64 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
                 .onFailure { err ->
-                    _opmlImport.value = OpmlImportUiState(error = err.message ?: "OPML 解析失败")
+                    if (err is CancellationException) throw err
+                    _opmlImport.value = OpmlImportUiState(error = "OPML 解析失败")
                 }
         }
     }
 
-    fun clearOpmlImport() {
-        _opmlImport.value = OpmlImportUiState()
+    fun retryOpmlFailures() {
+        val state = _opmlImport.value
+        importOpmlEntries(state.entries.filter { state.results[it.xmlUrl]?.error != null })
     }
 
     fun importOpmlEntries(selected: List<OpmlEntry>) {
-        if (selected.isEmpty()) return
+        val current = _opmlImport.value
+        val entries = selected.distinctBy { rssSubscriptionKey(it.xmlUrl) }
+        if (entries.isEmpty() || current.importing) return
+        val previous = current.results - entries.map { it.xmlUrl }.toSet()
+        _opmlImport.value = current.copy(
+            results = previous,
+            importing = true,
+            totalCount = previous.size + entries.size,
+            finished = false,
+            error = null
+        )
         viewModelScope.launch {
-            _opmlImport.update {
-                it.copy(
-                    importing = true,
-                    completedCount = 0,
-                    totalCount = selected.size,
-                    successCount = 0,
-                    failedCount = 0,
-                    finished = false,
-                    error = null
-                )
-            }
-            var ok = 0
-            var fail = 0
-            selected.forEachIndexed { index, entry ->
-                runCatching {
-                    val parsed = withContext(Dispatchers.IO) { RssFeedHttp.fetchAndParse(entry.xmlUrl) }
-                    withContext(Dispatchers.IO) {
-                        localStore.upsertRssSubscription(parsed, groupTag = entry.group)
+            val permits = Semaphore(3)
+            coroutineScope {
+                entries.forEach { entry ->
+                    launch {
+                        permits.withPermit {
+                            val result = importOpmlEntry(entry)
+                            _opmlImport.update { it.copy(results = it.results + (entry.xmlUrl to result)) }
+                        }
                     }
-                }.onSuccess { ok++ }.onFailure { fail++ }
-                _opmlImport.update {
-                    it.copy(
-                        completedCount = index + 1,
-                        successCount = ok,
-                        failedCount = fail
-                    )
                 }
             }
-            _opmlImport.update { it.copy(importing = false, finished = true) }
-            _messages.emit(if (ok > 0) "OPML 导入完成" else "OPML 导入失败")
-            if (ok > 0) refresh()
+            val finished = _opmlImport.value.copy(importing = false, finished = true)
+            _opmlImport.value = finished
+            if (finished.successCount > 0) refresh()
+        }
+    }
+
+    private suspend fun importOpmlEntry(entry: OpmlEntry): OpmlImportResult {
+        val parsed = try {
+            graph.rssSource.fetch(entry.xmlUrl, entry.title)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            return OpmlImportResult(error = error.message ?: "无法读取 RSS 订阅源")
+        }
+        return try {
+            val subscription = withContext(Dispatchers.IO) {
+                localStore.upsertRssSubscription(parsed, groupTag = entry.group)
+            }
+            OpmlImportResult(episodeCount = subscription.episodes.size)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            OpmlImportResult(error = "无法保存订阅")
         }
     }
 
@@ -499,7 +531,7 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
 
     fun loadMore() {
         val current = _state.value
-        if (!current.hasMore || current.cursors.isEmpty() || paginationJob?.isActive == true) return
+        if (current.loading || !current.hasMore || current.cursors.isEmpty() || paginationJob?.isActive == true) return
         val generation = loadGeneration
         paginationJob = viewModelScope.launch {
             _state.update { it.copy(loading = true) }
@@ -518,6 +550,7 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
                 }
                 .onFailure { error ->
                     if (error is CancellationException) throw error
+                    if (generation != loadGeneration) return@onFailure
                     _state.update { it.copy(loading = false) }
                     _messages.emit(error.message ?: "加载下一页失败")
                 }
@@ -611,6 +644,7 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
 
     private fun requestLoad() {
         loadJob?.cancel()
+        paginationJob?.cancel()
         val generation = ++loadGeneration
         loadJob = viewModelScope.launch {
             if (generation == loadGeneration) loadPage(generation)
@@ -628,7 +662,7 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
             searchCategory = snapshot.searchCategory,
             submittedQuery = snapshot.submittedQuery
         )
-        val pageKey = pageKey(pageRoot, snapshot.tab, snapshot.query, snapshot.submittedQuery)
+        val pageKey = pageKey(pageRoot, snapshot)
         val force = handledRefresh != snapshot.refreshVersion
         val account = graph.mediaUserToken()
         if (PageMemory.validate(account)) {
@@ -657,7 +691,17 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
 
         if (snapshot.tab == "资料库" && snapshot.section == "下载" && snapshot.detail == null && snapshot.browseCategory == null) {
             handledRefresh = snapshot.refreshVersion
-            _state.update { it.copy(pageKey = pageKey, loading = true, error = null, hasMore = false, cursors = emptyList()) }
+            _state.update {
+                it.copy(
+                    pageKey = pageKey,
+                    rows = if (it.pageKey == pageKey) it.rows else emptyList(),
+                    shelves = emptyList(),
+                    loading = true,
+                    error = null,
+                    hasMore = false,
+                    cursors = emptyList()
+                )
+            }
             val entries = withContext(Dispatchers.IO) {
                 _downloadStorageBytes.value = graph.downloads.totalDownloadedBytes()
                 graph.downloads.entries()
@@ -885,16 +929,11 @@ internal fun looksLikeFeedUrl(raw: String): Boolean {
 }
 
 internal fun searchInputChanged(state: CastflowUiState, query: String): CastflowUiState =
-    state.copy(
-        query = query,
-        submittedQuery = "",
-        browseCategory = null,
-        rows = emptyList(),
-        shelves = emptyList(),
-        cursors = emptyList(),
-        hasMore = false,
-        error = null
-    )
+    if (query.isBlank() && state.submittedQuery.isNotBlank()) {
+        searchSubmitted(state, "").copy(query = query)
+    } else {
+        state.copy(query = query)
+    }
 
 internal fun searchSubmitted(state: CastflowUiState, submitted: String): CastflowUiState =
     state.copy(
@@ -928,9 +967,9 @@ internal fun pageRootKey(
     }
 }
 
-internal fun pageKey(
-    pageRoot: String,
-    tab: String,
-    query: String,
-    submittedQuery: String
-): String = "$pageRoot/${if (tab == "搜索") submittedQuery else query}"
+internal fun pageKey(pageRoot: String, state: CastflowUiState): String {
+    val searchTerm = state.submittedQuery.takeIf {
+        state.tab == "搜索" && state.detail == null && state.browseCategory == null
+    }.orEmpty()
+    return "$pageRoot/$searchTerm"
+}

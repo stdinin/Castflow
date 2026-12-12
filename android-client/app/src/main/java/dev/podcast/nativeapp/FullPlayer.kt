@@ -163,6 +163,9 @@ private fun PlayerMorphGlassShell(
 @Composable
 fun FullPlayer(
     item: PodcastItem,
+    show: PodcastItem?,
+    onShow: (PodcastItem) -> Unit,
+    overlayOpen: Boolean,
     playing: Boolean,
     loading: Boolean,
     player: Player?,
@@ -187,7 +190,8 @@ fun FullPlayer(
     onSleep: (Int) -> Unit,
     onExtendSleep: (Int) -> Unit,
     onSleepEndOfEpisode: () -> Unit,
-    onStatusCoverage: (Boolean) -> Unit
+    onStatusCoverage: (Boolean) -> Unit,
+    playerGlass: HazeState = remember { HazeState() }
 ) {
     val extracted = rememberArtworkColors(item.artwork)
     val palette = extracted.copy(background = extracted.playerBackground, foreground = Color.White)
@@ -195,14 +199,13 @@ fun FullPlayer(
     val context = LocalContext.current
     val background by animateColorAsState(palette.background.copy(alpha = 1f), label = "playerBackdrop")
     val pageGlass = LocalGlassState.current
-    val playerGlass = remember { HazeState() }
     var menu by remember { mutableStateOf(false) }
     var normalMenuAnchor by remember { mutableStateOf<Rect?>(null) }
     var subtitleMenuAnchor by remember { mutableStateOf<Rect?>(null) }
     var sleep by remember { mutableStateOf(false) }
     var speedSheet by remember { mutableStateOf(false) }
     var effectsSheet by remember { mutableStateOf(false) }
-    var chaptersSheet by remember { mutableStateOf(false) }
+    var chaptersSheet by remember(item.id) { mutableStateOf(false) }
     val playbackSettings by playbackPreferences.state.collectAsStateWithLifecycle()
     val sleepTimer by PlaybackRuntimeState.sleepTimer.collectAsStateWithLifecycle()
     val activeSpeed by PlaybackRuntimeState.activeSpeed.collectAsStateWithLifecycle()
@@ -214,6 +217,8 @@ fun FullPlayer(
     }
     var episodeChapters by remember(item.id) { mutableStateOf<List<EpisodeChapter>>(emptyList()) }
     var currentPosForChapters by remember(item.id) { mutableLongStateOf(0L) }
+    var actualDuration by remember(item.id) { mutableLongStateOf(0L) }
+    val chapterDuration = actualDuration.takeIf { it > 0 } ?: item.duration
     val measuredCoverBounds = remember { AtomicReference<Rect?>(null) }
     val subtitleState by subtitles.state.collectAsStateWithLifecycle()
     val subtitleEnabled by subtitles.enabled.collectAsStateWithLifecycle()
@@ -232,9 +237,24 @@ fun FullPlayer(
             ?: 0L
         currentPosForChapters = position
         subtitles.load(item, position)
-        episodeChapters = runCatching { chapterRepository.loadChapters(item) }.getOrDefault(emptyList())
     }
-    LaunchedEffect(item.id, playing, episodeChapters.size) {
+    DisposableEffect(player, item.id) {
+        fun updateChapterPosition() {
+            val active = player?.takeIf { it.currentMediaItem?.mediaId == item.id }
+            currentPosForChapters = active?.currentPosition?.coerceAtLeast(0L) ?: 0L
+            actualDuration = active?.duration?.coerceAtLeast(0L) ?: 0L
+        }
+        val listener = object : Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) = updateChapterPosition()
+        }
+        updateChapterPosition()
+        player?.addListener(listener)
+        onDispose { player?.removeListener(listener) }
+    }
+    LaunchedEffect(item.id, item.description, item.chaptersUrl, chapterDuration) {
+        episodeChapters = chapterRepository.loadChapters(item.copy(duration = chapterDuration))
+    }
+    LaunchedEffect(player, item.id, playing, episodeChapters.size) {
         if (episodeChapters.isNotEmpty() && player != null) {
             while (true) {
                 val active = player.takeIf { it.currentMediaItem?.mediaId == item.id }
@@ -338,7 +358,7 @@ fun FullPlayer(
         }.collect { coverageCallback(it) }
     }
 
-    val anySheetOpen = menu || speedSheet || sleep || effectsSheet || chaptersSheet
+    val anySheetOpen = overlayOpen || menu || speedSheet || sleep || effectsSheet || chaptersSheet
     if (Build.VERSION.SDK_INT >= 33) {
         PredictiveBackHandler(enabled = !anySheetOpen && !closing && !subtitlesOpen) { events ->
             trackingBack = true
@@ -366,8 +386,8 @@ fun FullPlayer(
         Box(
             Modifier
                 .fillMaxSize()
-                .pointerInput(travelPx, sourceContainer, subtitlesOpen) {
-                    if (subtitlesOpen) return@pointerInput
+                .pointerInput(travelPx, sourceContainer, subtitlesOpen, anySheetOpen) {
+                    if (subtitlesOpen || anySheetOpen) return@pointerInput
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Main)
                         val pointerId = down.id
@@ -463,6 +483,9 @@ fun FullPlayer(
                             if (subtitleProgress > .001f) {
                                 SubtitleCompactHeader(
                                     item = item,
+                                    show = show,
+                                    onShow = onShow,
+                                    onEpisodeInfo = onEpisodeInfo,
                                     isSaved = isSaved,
                                     progress = subtitleProgress,
                                     palette = palette,
@@ -523,6 +546,9 @@ fun FullPlayer(
                                     ) {
                                         NormalPlayerIdentity(
                                             item = item,
+                                            show = show,
+                                            onShow = onShow,
+                                            onEpisodeInfo = onEpisodeInfo,
                                             isSaved = isSaved,
                                             coverSize = coverDp,
                                             palette = palette,
@@ -560,7 +586,7 @@ fun FullPlayer(
                                     val activeChapter = ChapterParser.currentChapterIndex(episodeChapters, currentPosForChapters)
                                         .takeIf { it in episodeChapters.indices }
                                         ?.let { episodeChapters[it] }
-                                        ?: episodeChapters.first()
+
                                     Row(
                                         Modifier
                                             .padding(top = 6.dp, bottom = 2.dp)
@@ -573,7 +599,7 @@ fun FullPlayer(
                                     ) {
                                         LocalizedIcon(Icons.AutoMirrored.Rounded.FormatListBulleted, null, Modifier.size(14.dp), tint = palette.foreground.copy(alpha = .85f))
                                         Text(
-                                            activeChapter.title,
+                                            activeChapter?.title ?: localizedString("章节"),
                                             color = palette.foreground.copy(alpha = .90f),
                                             fontSize = 12.sp,
                                             maxLines = 1,
@@ -717,14 +743,12 @@ fun FullPlayer(
                                                     alpha = if (episodeChapters.isNotEmpty()) .14f else .06f
                                                 )
                                             )
-                                            .glassTap {
-                                                if (episodeChapters.isNotEmpty()) chaptersSheet = true else onEpisodeInfo()
-                                            },
+                                            .glassTap { chaptersSheet = true },
                                         contentAlignment = Alignment.Center
                                     ) {
                                         LocalizedIcon(
                                             Icons.AutoMirrored.Rounded.FormatListBulleted,
-                                            "章节",
+                                            stringResource(R.string.player_chapters_notes),
                                             Modifier.size(lerp(24.dp, 20.dp, subtitleProgress)),
                                             tint = palette.foreground
                                         )
@@ -832,9 +856,11 @@ fun FullPlayer(
                         val coverSurface = 1f - playerGlassProgress(p)
                         shadowElevation = (8.dp * coverSurface * (1f - subtitleProgress)).toPx()
                     }
+                    .glassTap(onEpisodeInfo)
             )
 
-            Box(
+            // Transparent mini controls must not intercept the full-player footer.
+            if (showMorphGlass) Box(
                 Modifier
                     .offset {
                         androidx.compose.ui.unit.IntOffset(
@@ -896,9 +922,7 @@ fun FullPlayer(
                     anchorBounds = anchor,
                     actions = buildList {
                         add(GlassMenuAction("单集详情", Icons.Rounded.Info) { onEpisodeInfo() })
-                        if (episodeChapters.isNotEmpty()) {
-                            add(GlassMenuAction("章节", Icons.AutoMirrored.Rounded.FormatListBulleted) { chaptersSheet = true })
-                        }
+                        add(GlassMenuAction("章节", Icons.AutoMirrored.Rounded.FormatListBulleted) { chaptersSheet = true })
                         add(GlassMenuAction("音频增强", Icons.Rounded.GraphicEq) { effectsSheet = true })
                         add(GlassMenuAction("播放速度", Icons.Rounded.Speed) { speedSheet = true })
                         add(GlassMenuAction("睡眠定时", Icons.Rounded.Bedtime, dividerAfter = true) { sleep = true })
@@ -1002,7 +1026,8 @@ fun FullPlayer(
             ChaptersSheet(
                 chapters = episodeChapters,
                 currentPositionMs = currentPosForChapters,
-                episodeDurationMs = player?.duration?.coerceAtLeast(0L) ?: item.duration,
+                episodeDurationMs = chapterDuration,
+                description = item.description,
                 onSeek = onSeek,
                 onDismiss = { chaptersSheet = false }
             )
@@ -1012,8 +1037,37 @@ fun FullPlayer(
 }
 
 @Composable
+private fun PlayerShowLink(
+    show: PodcastItem?,
+    author: String,
+    palette: ArtworkColors,
+    compact: Boolean,
+    onShow: (PodcastItem) -> Unit
+) {
+    val link = if (show != null) Modifier.glassTap { onShow(show) } else Modifier
+    Row(link.padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            show?.title?.ifBlank { author } ?: author,
+            modifier = Modifier.weight(1f, fill = false),
+            fontSize = if (compact) 12.sp else 18.sp,
+            lineHeight = if (compact) 15.sp else 22.sp,
+            color = palette.secondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        if (show != null) {
+            Icon(Icons.Rounded.ChevronRight, stringResource(R.string.player_open_show),
+                Modifier.size(if (compact) 16.dp else 20.dp), tint = palette.secondary)
+        }
+    }
+}
+
+@Composable
 private fun NormalPlayerIdentity(
     item: PodcastItem,
+    show: PodcastItem?,
+    onShow: (PodcastItem) -> Unit,
+    onEpisodeInfo: () -> Unit,
     isSaved: Boolean,
     coverSize: androidx.compose.ui.unit.Dp,
     palette: ArtworkColors,
@@ -1025,7 +1079,7 @@ private fun NormalPlayerIdentity(
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             var titleOverflows by remember(item.id, item.title, coverSize) { mutableStateOf(false) }
-            Box {
+            Box(Modifier.glassTap(onEpisodeInfo)) {
                 androidx.compose.material3.Text(
                     item.title,
                     modifier = Modifier.fillMaxWidth().clipToBounds().then(
@@ -1044,13 +1098,7 @@ private fun NormalPlayerIdentity(
                     onTextLayout = { if (!titleOverflows) titleOverflows = it.hasVisualOverflow }
                 )
             }
-            androidx.compose.material3.Text(
-                item.author,
-                fontSize = 20.sp,
-                color = palette.secondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            PlayerShowLink(show, item.author, palette, compact = false, onShow)
         }
         Spacer(Modifier.width(12.dp))
         Row(Modifier.offset(x = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1076,6 +1124,9 @@ private fun NormalPlayerIdentity(
 @Composable
 private fun SubtitleCompactHeader(
     item: PodcastItem,
+    show: PodcastItem?,
+    onShow: (PodcastItem) -> Unit,
+    onEpisodeInfo: () -> Unit,
     isSaved: Boolean,
     progress: Float,
     palette: ArtworkColors,
@@ -1101,20 +1152,14 @@ private fun SubtitleCompactHeader(
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
             Text(
                 item.title,
+                modifier = Modifier.glassTap(onEpisodeInfo),
                 fontSize = 16.sp,
                 lineHeight = 19.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Text(
-                item.author,
-                color = palette.secondary,
-                fontSize = 12.sp,
-                lineHeight = 15.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            PlayerShowLink(show, item.author, palette, compact = true, onShow)
         }
         SoftIconButton(onSave, Modifier.size(38.dp)) {
             LocalizedIcon(

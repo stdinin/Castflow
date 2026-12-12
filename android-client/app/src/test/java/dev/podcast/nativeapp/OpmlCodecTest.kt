@@ -74,4 +74,15 @@ class OpmlCodecTest {
     @Test fun blankInputReturnsEmptyList() {
         assertEquals(emptyList<OpmlEntry>(), OpmlCodec.parse("   "))
     }
+
+    @Test fun importsPublisherAndCatalogAliasesAsOneShow() {
+        val opml = """
+            <opml version="2.0"><body>
+                <outline text="Example Show" xmlUrl="https://justpodmedia.com/rss/left-right.xml"/>
+                <outline text="Example Show" xmlUrl="https://feed.xyzfm.space/cv4bkgpuglwp"/>
+            </body></opml>
+        """.trimIndent()
+
+        assertEquals("https://justpodmedia.com/rss/left-right.xml", OpmlCodec.parse(opml).single().xmlUrl)
+    }
 }
