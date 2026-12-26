@@ -317,19 +317,29 @@ class LocalPodcastStore(context: Context) {
 internal fun buildRssSubscription(parsed: ParsedRssFeed, existing: RssSubscription?, nowMs: Long): RssSubscription {
     val showId = existing?.show?.id ?: parsed.show.id
     val feedUrl = existing?.feedUrl ?: parsed.feedUrl
-    val chapters = mutableMapOf<String, List<EpisodeChapter>>()
-    val episodes = parsed.episodes.distinctBy { it.id }.map { episode ->
+    // A feed or catalog response may contain only the latest N episodes. Absence
+    // from this response is not a deletion signal: keep the local archive, including
+    // its stable IDs (progress, favorites and downloads reference those IDs).
+    val chapters = existing?.chaptersByEpisodeId.orEmpty().toMutableMap()
+    val currentEpisodes = parsed.episodes.distinctBy { it.id }.map { episode ->
         val id = if (showId == parsed.show.id) episode.id else {
             RssFeedParser.episodeIdFor(showId, episode.guid, episode.audio, episode.title)
         }
-        parsed.chaptersByEpisodeId[episode.id]?.let { chapters[id] = it }
+        parsed.chaptersByEpisodeId[episode.id]?.takeIf { it.isNotEmpty() }?.let {
+            chapters[id] = it
+        }
         episode.copy(id = id, showId = showId, feedUrl = feedUrl)
     }
+    // Incoming data wins for the same stable episode ID, after alias remapping.
+    val episodes = (currentEpisodes + existing?.episodes.orEmpty())
+        .distinctBy { it.id }
+        .sortedByDescending { it.pubDateMs }
+    val knownEpisodeIds = episodes.mapTo(mutableSetOf()) { it.id }
     return RssSubscription(
         feedUrl = feedUrl,
         show = parsed.show.copy(id = showId, showId = showId, feedUrl = feedUrl),
         episodes = episodes,
-        chaptersByEpisodeId = chapters,
+        chaptersByEpisodeId = chapters.filterKeys { it in knownEpisodeIds },
         subscribedAtMs = existing?.subscribedAtMs ?: nowMs,
         lastRefreshedMs = nowMs
     )

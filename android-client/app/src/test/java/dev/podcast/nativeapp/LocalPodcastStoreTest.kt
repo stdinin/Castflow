@@ -133,4 +133,107 @@ class LocalPodcastStoreTest {
         assertEquals(ShowSortOrder.RECENT_ADDED, decoded.showSortOrder)
         assertEquals(ShowFilterMode.ALL, decoded.showFilterMode)
     }
+
+    @Test fun refreshFromShortFeedKeepsArchiveAndChapterDataAfterReload() {
+        val feedUrl = "https://example.com/feed.xml"
+        val showId = RssFeedParser.showIdForUrl(feedUrl)
+        val show = PodcastItem(showId, "podcasts", "Show", "", "", "", "", 0L,
+            showId = showId, feedUrl = feedUrl)
+        fun episode(index: Int): PodcastItem {
+            val guid = "ep-$index"
+            val audio = "https://example.com/$index.mp3"
+            val title = "Episode $index"
+            return PodcastItem(RssFeedParser.episodeIdFor(showId, guid, audio, title),
+                "podcast-episodes", title, "", "", audio, "", 1000L,
+                showId = showId, feedUrl = feedUrl, guid = guid, pubDateMs = index.toLong())
+        }
+        val archive = (1..200).map(::episode).reversed()
+        val retainedId = episode(1).id
+        val unchangedId = episode(190).id
+        val refreshedId = episode(200).id
+        val initial = ParsedRssFeed(feedUrl, show, archive, mapOf(
+            retainedId to listOf(EpisodeChapter(0L, "Archived chapter")),
+            unchangedId to listOf(EpisodeChapter(0L, "Previous cached chapter")),
+            refreshedId to listOf(EpisodeChapter(0L, "Old chapter"))
+        ))
+        val existing = buildRssSubscription(initial, null, 1L)
+        val latestWindow = (182..201).map(::episode).reversed()
+            .map { if (it.id == refreshedId) it.copy(title = "Revised episode") else it }
+        val refreshed = buildRssSubscription(
+            ParsedRssFeed(feedUrl, show, latestWindow, mapOf(
+                refreshedId to listOf(EpisodeChapter(0L, "Updated chapter"))
+            )), existing, 2L
+        )
+        val repeated = buildRssSubscription(
+            ParsedRssFeed(feedUrl, show, latestWindow), refreshed, 3L
+        )
+        val restored = LocalLibraryCodec.decode(
+            JSONObject(LocalLibraryCodec.encode(LocalLibrarySnapshot(
+                rssSubscriptions = listOf(repeated),
+                localSavedEpisodes = listOf(episode(1)),
+                playbackHistory = listOf(PlaybackHistoryEntry(episode(1), 1L))
+            )).toString())
+        )
+        val subscription = restored.rssSubscriptions.single()
+
+        assertEquals(201, subscription.episodes.size)
+        assertEquals(201, subscription.episodes.map { it.id }.distinct().size)
+        assertEquals(episode(201).id, subscription.episodes.first().id)
+        assertEquals(retainedId, subscription.episodes.last().id)
+        assertEquals("Revised episode", subscription.episodes.single { it.id == refreshedId }.title)
+        assertEquals("Archived chapter", subscription.chaptersByEpisodeId[retainedId]?.single()?.title)
+        assertEquals("Previous cached chapter", subscription.chaptersByEpisodeId[unchangedId]?.single()?.title)
+        assertEquals("Updated chapter", subscription.chaptersByEpisodeId[refreshedId]?.single()?.title)
+        assertEquals(1L, subscription.subscribedAtMs)
+        assertEquals(3L, subscription.lastRefreshedMs)
+        assertEquals(retainedId, restored.localSavedEpisodes.single().id)
+        assertEquals(retainedId, restored.playbackHistory.single().episode.id)
+    }
+
+    @Test fun aliasRefreshMergesAfterStableIdRemapping() {
+        val oldUrl = "https://justpodmedia.com/rss/left-right.xml"
+        val aliasUrl = "https://feed.xyzfm.space/cv4bkgpuglwp"
+        val original = RssFeedParser.parse(
+            """
+            <rss><channel><title>Show</title>
+              <item><title>Old</title><guid>old</guid><enclosure url="https://example.com/old.mp3" /></item>
+              <item><title>Current</title><guid>current</guid><enclosure url="https://example.com/current.mp3" /></item>
+            </channel></rss>
+            """.trimIndent(), oldUrl
+        )
+        val existing = buildRssSubscription(original, null, 1L)
+        val alias = RssFeedParser.parse(
+            """
+            <rss><channel><title>Show</title>
+              <item><title>Current revised</title><guid>current</guid><enclosure url="https://example.com/revised.mp3" /></item>
+            </channel></rss>
+            """.trimIndent(), aliasUrl
+        )
+        val refreshed = buildRssSubscription(alias.copy(chaptersByEpisodeId = mapOf(
+            alias.episodes.single().id to listOf(EpisodeChapter(0L, "Remapped"))
+        )), existing, 2L)
+        val originalId = original.episodes.single { it.guid == "current" }.id
+
+        assertEquals(oldUrl, refreshed.feedUrl)
+        assertEquals(existing.show.id, refreshed.show.id)
+        assertEquals(2, refreshed.episodes.size)
+        assertEquals(originalId, refreshed.episodes.single { it.guid == "current" }.id)
+        assertEquals("Current revised", refreshed.episodes.single { it.guid == "current" }.title)
+        assertEquals("Remapped", refreshed.chaptersByEpisodeId[originalId]?.single()?.title)
+        assertTrue(refreshed.episodes.all { it.feedUrl == oldUrl && it.showId == existing.show.id })
+    }
+
+    @Test fun emptyFeedRefreshRetainsKnownEpisodes() {
+        val feed = RssFeedParser.parse(
+            """
+            <rss><channel><title>Show</title>
+              <item><title>Episode</title><guid>ep</guid><enclosure url="https://example.com/ep.mp3" /></item>
+            </channel></rss>
+            """.trimIndent(), "https://example.com/feed.xml"
+        )
+        val existing = buildRssSubscription(feed, null, 1L)
+        val refreshed = buildRssSubscription(feed.copy(episodes = emptyList()), existing, 2L)
+        assertEquals(existing.episodes, refreshed.episodes)
+        assertEquals(2L, refreshed.lastRefreshedMs)
+    }
 }
