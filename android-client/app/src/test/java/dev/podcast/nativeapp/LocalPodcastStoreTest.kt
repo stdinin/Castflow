@@ -2,6 +2,10 @@ package dev.podcast.nativeapp
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
+import java.io.IOException
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -235,5 +239,89 @@ class LocalPodcastStoreTest {
         val refreshed = buildRssSubscription(feed.copy(episodes = emptyList()), existing, 2L)
         assertEquals(existing.episodes, refreshed.episodes)
         assertEquals(2L, refreshed.lastRefreshedMs)
+    }
+
+    @Test fun failedFavoriteSaveDoesNotPublishOrPersistTheChange() = runBlocking {
+        val persistence = FaultInjectingLibraryPersistence()
+        val store = LocalPodcastStore(persistence)
+        val episode = favoriteTestEpisode("new")
+        persistence.failWrite = true
+
+        assertFalse(persistEpisodeFavoriteChange(store, episode, true))
+        assertFalse(store.isLocallySaved(episode.id))
+        assertEquals(0, store.revision.value)
+        assertFalse(LocalPodcastStore(persistence).isLocallySaved(episode.id))
+        assertEquals(listOf(true), persistence.verifiedRequests)
+    }
+
+    @Test fun failedFavoriteRemovalKeepsPreviouslySavedEpisodeAndRevision() = runBlocking {
+        val episode = favoriteTestEpisode("saved")
+        val persistence = FaultInjectingLibraryPersistence(LocalLibrarySnapshot(localSavedEpisodes = listOf(episode)))
+        val store = LocalPodcastStore(persistence)
+        persistence.failWrite = true
+
+        assertFalse(persistEpisodeFavoriteChange(store, episode, false))
+        assertTrue(store.isLocallySaved(episode.id))
+        assertEquals(0, store.revision.value)
+        assertTrue(LocalPodcastStore(persistence).isLocallySaved(episode.id))
+        assertEquals(listOf(true), persistence.verifiedRequests)
+    }
+
+    @Test fun successfulFavoriteSaveAndRemovalSurviveReload() = runBlocking {
+        val persistence = FaultInjectingLibraryPersistence()
+        val first = LocalPodcastStore(persistence)
+        val episode = favoriteTestEpisode("episode")
+
+        assertTrue(persistEpisodeFavoriteChange(first, episode, true))
+        assertTrue(first.isLocallySaved(episode.id))
+        assertEquals(1, first.revision.value)
+        val reloaded = LocalPodcastStore(persistence)
+        assertTrue(reloaded.isLocallySaved(episode.id))
+
+        assertTrue(persistEpisodeFavoriteChange(reloaded, episode, false))
+        assertFalse(reloaded.isLocallySaved(episode.id))
+        assertEquals(1, reloaded.revision.value)
+        assertFalse(LocalPodcastStore(persistence).isLocallySaved(episode.id))
+        assertEquals(listOf(true, true), persistence.verifiedRequests)
+    }
+
+    @Test fun failedFavoriteWriteCanBeRetriedWithoutDuplicateOrFalseRevision() = runBlocking {
+        val episode = favoriteTestEpisode("retry")
+        val persistence = FaultInjectingLibraryPersistence()
+        val store = LocalPodcastStore(persistence)
+        persistence.failWrite = true
+        assertFalse(persistEpisodeFavoriteChange(store, episode, true))
+        persistence.failWrite = false
+        assertTrue(persistEpisodeFavoriteChange(store, episode, true))
+        assertEquals(listOf(episode.id), LocalPodcastStore(persistence).current().localSavedEpisodes.map { it.id })
+        assertEquals(1, store.revision.value)
+    }
+
+    @Test fun directFavoriteMutationSurfacesStorageFailure() {
+        val persistence = FaultInjectingLibraryPersistence().apply { failWrite = true }
+        val store = LocalPodcastStore(persistence)
+        assertThrows(IOException::class.java) { store.saveEpisodeLocally(favoriteTestEpisode("failure")) }
+        assertEquals(0, store.revision.value)
+    }
+
+    private fun favoriteTestEpisode(id: String) = PodcastItem(
+        id, "podcast-episodes", "Sample episode", "", "", "https://example.com/$id.mp3", "", 1000L
+    )
+
+    private class FaultInjectingLibraryPersistence(
+        initial: LocalLibrarySnapshot = LocalLibrarySnapshot()
+    ) : LocalLibraryPersistence {
+        private var persistedJson = LocalLibraryCodec.encode(initial).toString()
+        var failWrite = false
+        val verifiedRequests = mutableListOf<Boolean>()
+
+        override fun load(): LocalLibrarySnapshot =
+            LocalLibraryCodec.decode(JSONObject(persistedJson))
+
+        override fun save(data: LocalLibrarySnapshot, requireVerified: Boolean) {
+            verifiedRequests += requireVerified
+            if (failWrite) throw IOException("Injected disk write failure")
+            persistedJson = LocalLibraryCodec.encode(data).toString()
+        }
     }
 }

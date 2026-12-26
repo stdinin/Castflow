@@ -3,6 +3,10 @@ package dev.podcast.nativeapp
 import android.content.Context
 import android.util.AtomicFile
 import java.io.File
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -50,12 +54,20 @@ data class LocalLibrarySnapshot(
     val showFilterMode: ShowFilterMode = ShowFilterMode.ALL
 )
 
-class LocalPodcastStore(context: Context) {
-    private val storeFile = File(File(context.filesDir, "local-library").apply { mkdirs() }, "library-v1.json")
+internal interface LocalLibraryPersistence {
+    fun load(): LocalLibrarySnapshot
+    fun save(data: LocalLibrarySnapshot, requireVerified: Boolean)
+}
+
+class LocalPodcastStore internal constructor(private val persistence: LocalLibraryPersistence) {
+    constructor(context: Context) : this(
+        AtomicLibraryPersistence(File(File(context.filesDir, "local-library").apply { mkdirs() }, "library-v1.json"))
+    )
+
     private val lock = Any()
 
     @Volatile
-    private var snapshot: LocalLibrarySnapshot = loadFromDisk()
+    private var snapshot: LocalLibrarySnapshot = persistence.load()
 
     private val _revision = MutableStateFlow(0)
     val revision: StateFlow<Int> = _revision.asStateFlow()
@@ -191,14 +203,14 @@ class LocalPodcastStore(context: Context) {
     }
 
     fun saveEpisodeLocally(episode: PodcastItem) {
-        mutate { current ->
+        mutate(requireSaved = true) { current ->
             val next = listOf(episode) + current.localSavedEpisodes.filterNot { it.id == episode.id }
             current.copy(localSavedEpisodes = next)
         }
     }
 
     fun unsaveEpisodeLocally(episodeId: String) {
-        mutate { current ->
+        mutate(requireSaved = true) { current ->
             current.copy(localSavedEpisodes = current.localSavedEpisodes.filterNot { it.id == episodeId })
         }
     }
@@ -284,27 +296,9 @@ class LocalPodcastStore(context: Context) {
     private fun mutate(requireSaved: Boolean = false, transform: (LocalLibrarySnapshot) -> LocalLibrarySnapshot) {
         synchronized(lock) {
             val next = transform(snapshot)
-            runCatching { saveToDisk(next) }.onFailure { if (requireSaved) throw it }
+            runCatching { persistence.save(next, requireSaved) }.onFailure { if (requireSaved) throw it }
             snapshot = next
             _revision.value += 1
-        }
-    }
-
-    private fun loadFromDisk(): LocalLibrarySnapshot = runCatching {
-        val json = AtomicFile(storeFile).openRead().bufferedReader(Charsets.UTF_8).use { it.readText() }
-        LocalLibraryCodec.decode(JSONObject(json))
-    }.getOrDefault(LocalLibrarySnapshot())
-
-    private fun saveToDisk(data: LocalLibrarySnapshot) {
-        val bytes = LocalLibraryCodec.encode(data).toString().toByteArray(Charsets.UTF_8)
-        val atomic = AtomicFile(storeFile)
-        val stream = atomic.startWrite()
-        try {
-            stream.write(bytes)
-            atomic.finishWrite(stream)
-        } catch (e: Exception) {
-            atomic.failWrite(stream)
-            throw e
         }
     }
 
@@ -312,6 +306,51 @@ class LocalPodcastStore(context: Context) {
         private const val MAX_HISTORY_ITEMS = 200
         private const val MAX_SEARCH_HISTORY = 12
     }
+}
+
+private class AtomicLibraryPersistence(private val storeFile: File) : LocalLibraryPersistence {
+    override fun load(): LocalLibrarySnapshot = runCatching {
+        val json = AtomicFile(storeFile).openRead().bufferedReader(Charsets.UTF_8).use { it.readText() }
+        LocalLibraryCodec.decode(JSONObject(json))
+    }.getOrDefault(LocalLibrarySnapshot())
+
+    override fun save(data: LocalLibrarySnapshot, requireVerified: Boolean) {
+        val bytes = LocalLibraryCodec.encode(data).toString().toByteArray(Charsets.UTF_8)
+        val atomic = AtomicFile(storeFile)
+        val stream = atomic.startWrite()
+        try {
+            stream.write(bytes)
+            // AtomicFile.finishWrite may only log sync/rename failures. For operations
+            // that promise a durable change, surface a sync exception before committing.
+            if (requireVerified) stream.fd.sync()
+            atomic.finishWrite(stream)
+        } catch (e: Exception) {
+            atomic.failWrite(stream)
+            throw e
+        }
+        // Read after finishWrite, never during a write. A successful return alone
+        // does not prove that AtomicFile actually replaced its previous base file.
+        if (requireVerified && !atomic.openRead().use { it.readBytes() }.contentEquals(bytes)) {
+            throw IOException("Unable to verify saved local library")
+        }
+    }
+}
+
+/** Gate all favorite success notifications and account sync on the local commit. */
+internal suspend fun persistEpisodeFavoriteChange(
+    store: LocalPodcastStore,
+    episode: PodcastItem,
+    shouldSave: Boolean
+): Boolean = try {
+    withContext(Dispatchers.IO) {
+        if (shouldSave) store.saveEpisodeLocally(episode)
+        else store.unsaveEpisodeLocally(episode.id)
+    }
+    true
+} catch (error: CancellationException) {
+    throw error
+} catch (_: Exception) {
+    false
 }
 
 internal fun buildRssSubscription(parsed: ParsedRssFeed, existing: RssSubscription?, nowMs: Long): RssSubscription {

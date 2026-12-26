@@ -312,9 +312,12 @@ class CastflowViewModel(application: Application) : AndroidViewModel(application
     fun toggleSaveEpisode(episode: PodcastItem, forceValue: Boolean? = null) {
         viewModelScope.launch {
             val shouldSave = forceValue ?: !isEpisodeSaved(episode.id)
-            withContext(Dispatchers.IO) {
-                if (shouldSave) localStore.saveEpisodeLocally(episode)
-                else localStore.unsaveEpisodeLocally(episode.id)
+            if (!persistEpisodeFavoriteChange(localStore, episode, shouldSave)) {
+                _messages.emit(
+                    if (shouldSave) "无法确认已保存单集，请检查设备存储后重试"
+                    else "无法确认已取消保存，请检查设备存储后重试"
+                )
+                return@launch
             }
             if (_state.value.signedIn && isAppleCatalogId(episode.id)) {
                 runCatching {
