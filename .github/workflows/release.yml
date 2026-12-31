@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v1.5.0)'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -15,6 +21,7 @@ jobs:
       run:
         working-directory: android-client
     env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
       CASTFLOW_KEYSTORE_FILE: ${{ github.workspace }}/castflow-release.jks
       CASTFLOW_KEYSTORE_PASSWORD: ${{ secrets.CASTFLOW_KEYSTORE_PASSWORD }}
       CASTFLOW_KEY_ALIAS: ${{ secrets.CASTFLOW_KEY_ALIAS }}
@@ -22,6 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
           fetch-depth: 0
       - name: Check signing secrets
         id: signing
@@ -49,7 +57,7 @@ jobs:
           test -n "$CASTFLOW_KEY_ALIAS" || { echo "CASTFLOW_KEY_ALIAS is required"; exit 1; }
           test -n "$CASTFLOW_KEY_PASSWORD" || { echo "CASTFLOW_KEY_PASSWORD is required"; exit 1; }
           python3 tools/scan_secrets.py --all
-          echo "$KEYSTORE_BASE64" | base64 -d > "$CASTFLOW_KEYSTORE_FILE"
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$CASTFLOW_KEYSTORE_FILE"
       - uses: actions/setup-java@v4
         if: steps.signing.outputs.available == 'true'
         with:
@@ -67,9 +75,10 @@ jobs:
         id: version
         shell: bash
         run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid release tag: $RELEASE_TAG"; exit 1; }
           VERSION_NAME=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n1)
           VERSION_CODE=$(sed -n 's/.*versionCode = \([0-9][0-9]*\).*/\1/p' app/build.gradle.kts | head -n1)
-          test "$GITHUB_REF_NAME" = "v$VERSION_NAME" || { echo "Tag $GITHUB_REF_NAME does not match $VERSION_NAME"; exit 1; }
+          test "$RELEASE_TAG" = "v$VERSION_NAME" || { echo "Tag $RELEASE_TAG does not match $VERSION_NAME"; exit 1; }
           NOTES="../docs/release-notes/$VERSION_NAME.md"
           test -f "$NOTES"
           grep -q '^### 中文$' "$NOTES"
@@ -102,13 +111,13 @@ jobs:
         run: |
           ASSET="Castflow-${{ steps.version.outputs.name }}.apk"
           NOTES="${{ steps.version.outputs.notes }}"
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "$ASSET" --clobber
-            gh release edit "$GITHUB_REF_NAME" \
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$ASSET" --clobber
+            gh release edit "$RELEASE_TAG" \
               --title "Castflow ${{ steps.version.outputs.name }}" \
               --notes-file "$NOTES"
           else
-            gh release create "$GITHUB_REF_NAME" "$ASSET" \
+            gh release create "$RELEASE_TAG" "$ASSET" \
               --title "Castflow ${{ steps.version.outputs.name }}" \
               --notes-file "$NOTES"
           fi
