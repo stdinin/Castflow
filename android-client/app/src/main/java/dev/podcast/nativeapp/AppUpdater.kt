@@ -39,7 +39,7 @@ internal const val UPDATE_CHECK_INTERVAL_MS = 48L * 60L * 60L * 1_000L
 internal const val AUTO_CHECK_UPDATES_KEY = "autoCheckUpdatesEnabled"
 internal const val LAST_UPDATE_CHECK_TIMESTAMP_KEY = "lastUpdateCheckTimestampMs"
 internal const val DEFAULT_RELEASE_PAGE_URL =
-    "https://github.com/lljszzc/Castflow/releases/latest"
+    "https://github.com/stdinin/Castflow/releases/latest"
 internal const val NETWORK_FALLBACK_MESSAGE =
     "当前网络可能无法直连 GitHub，请前往 Release 页面手动下载安装。"
 internal const val MAX_UPDATE_REDIRECTS = 5
@@ -128,6 +128,24 @@ data class GitHubReleaseAsset(
     val sizeBytes: Long
 )
 
+internal fun selectPreferredApkAsset(assets: List<GitHubReleaseAsset>): GitHubReleaseAsset? =
+    assets.minByOrNull { asset -> apkAssetPreferenceRank(asset.name) }
+
+private fun apkAssetPreferenceRank(name: String): Int {
+    val tokens = name.lowercase(Locale.ROOT)
+        .removeSuffix(".apk")
+        .split(Regex("[^a-z0-9]+"))
+        .filter(String::isNotEmpty)
+        .toSet()
+    val isDebug = "debug" in tokens || "debuggable" in tokens
+    if (isDebug) return 3
+    val isProfileLab = "profilelab" in tokens || ("profile" in tokens && "lab" in tokens)
+    if (isProfileLab) return 2
+    val isPerformance = "performance" in tokens
+    if (isPerformance) return 1
+    return 0
+}
+
 data class GitHubRelease(
     val tagName: String,
     val versionName: String,
@@ -136,12 +154,12 @@ data class GitHubRelease(
     val htmlUrl: String
 ) {
     val apkAsset: GitHubReleaseAsset?
-        get() = assets.firstOrNull()
+        get() = selectPreferredApkAsset(assets)
 }
 
 internal object GitHubUpdateUrls {
-    const val API_URL = "https://api.github.com/repos/lljszzc/Castflow/releases/latest"
-    private const val repositoryPath = "/lljszzc/Castflow/"
+    const val API_URL = "https://api.github.com/repos/stdinin/Castflow/releases/latest"
+    private const val repositoryPath = "/stdinin/Castflow/"
     private val redirectHosts = setOf(
         "github.com",
         "objects.githubusercontent.com",
@@ -149,7 +167,7 @@ internal object GitHubUpdateUrls {
     )
 
     fun isAllowedApi(url: String): Boolean = isHttpsHost(url, "api.github.com") { path ->
-        path == "/repos/lljszzc/Castflow/releases/latest"
+        path == "/repos/stdinin/Castflow/releases/latest"
     }
 
     fun isAllowedReleasePage(url: String): Boolean = isHttpsHost(url, "github.com") { path ->
@@ -215,7 +233,7 @@ internal object GitHubUpdateHttp {
     private const val connectTimeoutMillis = 15_000
     private const val readTimeoutMillis = 30_000
     private const val maxApiBytes = 2 * 1024 * 1024
-    private const val userAgent = "Castflow-Android/${BuildConfig.VERSION_NAME} (+https://github.com/lljszzc/Castflow)"
+    private const val userAgent = "Castflow-Android/${BuildConfig.VERSION_NAME} (+https://github.com/stdinin/Castflow)"
 
     suspend fun readLatestRelease(): String {
         val connection = openFollowingRedirects(

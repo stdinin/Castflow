@@ -468,4 +468,7 @@
     <string name="player_all_chapters">Show all chapters (%1$d)</string>
     <string name="player_time_jump">Jump by time</string>
     <string name="player_current_chapter">Current chapter</string>
+    <string name="favorite_save_unconfirmed">Could not confirm saving this episode. Check device storage and try again.</string>
+    <string name="favorite_unsave_unconfirmed">Could not confirm removing this saved episode. Check device storage and try again.</string>
+    <string name="rss_unsupported_scheme">Unsupported feed URL scheme</string>
 </resources>

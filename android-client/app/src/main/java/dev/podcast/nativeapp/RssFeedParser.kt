@@ -4,7 +4,9 @@ import java.io.StringReader
 import java.net.URI
 import java.security.MessageDigest
 import java.time.Instant
+import java.time.LocalDateTime
 import java.time.OffsetDateTime
+import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeFormatterBuilder
@@ -22,12 +24,16 @@ data class ParsedRssFeed(
     val episodes: List<PodcastItem>,
     val chaptersByEpisodeId: Map<String, List<EpisodeChapter>> = emptyMap(),
     val language: String = "",
-    val redirectUrl: String? = null
+    val redirectUrl: String? = null,
+    val transcriptsByEpisodeId: Map<String, List<TranscriptRef>> = emptyMap()
 )
 
 object RssFeedParser {
     private val whitespaceRegex = Regex("\\s+")
-    private val timeFractionRegex = Regex("""(\d+(?:\.\d+)?)""")
+    private val durationSecondsRegex = Regex("""^(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds?)?$""", RegexOption.IGNORE_CASE)
+    private val septMonthRegex = Regex("(?i)\\bSept\\b")
+    private val utZoneRegex = Regex("\\bUT\\b")
+    private val numericEntityRegex = Regex("""&#(?:x([0-9a-fA-F]+)|(\d+));""")
 
     fun showIdForUrl(feedUrl: String): String =
         "rss_" + sha256Hex(canonicalFeedUrl(feedUrl)).take(16)
@@ -47,12 +53,12 @@ object RssFeedParser {
             ""
         }
         val path = uri.rawPath.orEmpty().trimEnd('/')
-        val query = uri.rawQuery?.let { "?$it" }.orEmpty()
+        val query = uri.rawQuery?.takeIf(String::isNotBlank)?.let { "?$it" }.orEmpty()
         if (scheme.isNotBlank() && host.isNotBlank()) "$scheme://$host$port$path$query" else url.trim()
     }.getOrDefault(url.trim())
 
     fun parse(xml: String, feedUrl: String): ParsedRssFeed {
-        val trimmed = xml.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        val trimmed = stripInvalidXmlChars(xml).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
         require(trimmed.isNotBlank()) { "订阅源内容为空" }
         val document = parseXml(trimmed)
         val root = document.documentElement ?: error("无法解析订阅源格式")
@@ -86,10 +92,11 @@ object RssFeedParser {
             ?: firstDirectChildText(channel, "creator")
             ?: firstDirectChildText(channel, "managingEditor")
             ?: ""
-        val description = firstDirectChildText(channel, "summary", namespaceHint = "itunes")
-            ?: firstDirectChildText(channel, "description")
-            ?: firstDirectChildText(channel, "subtitle", namespaceHint = "itunes")
-            ?: ""
+        val description = longestOf(
+            firstDirectChildText(channel, "description"),
+            firstDirectChildText(channel, "summary", namespaceHint = "itunes"),
+            firstDirectChildText(channel, "subtitle", namespaceHint = "itunes")
+        )
         val artwork = extractRssImage(channel)
         val link = firstDirectChildText(channel, "link").orEmpty()
         val language = firstDirectChildText(channel, "language").orEmpty()
@@ -98,17 +105,14 @@ object RssFeedParser {
             ?.takeIf { it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true) }
 
         val chaptersMap = linkedMapOf<String, List<EpisodeChapter>>()
+        val transcriptsMap = linkedMapOf<String, List<TranscriptRef>>()
         val itemNodes = directChildren(channel, "item")
         val episodes = itemNodes.mapIndexedNotNull { index, item ->
             val epTitle = firstDirectChildText(item, "title")?.let(::cleanPlainText).orEmpty()
-            val enclosure = firstDirectChild(item, "enclosure")
-            val mediaContent = directChildren(item, "content").firstOrNull {
-                val medium = it.getAttribute("medium")
-                val type = it.getAttribute("type")
-                medium.equals("audio", true) || type.startsWith("audio/", true) || it.getAttribute("url").isNotBlank()
-            }
-            val audioUrl = enclosure?.getAttribute("url")?.trim()?.takeIf(String::isNotEmpty)
-                ?: mediaContent?.getAttribute("url")?.trim()?.takeIf(String::isNotEmpty)
+            val enclosure = selectAudioEnclosure(item)
+            val mediaContent = selectAudioMediaContent(item)
+            val audioUrl = enclosure?.let { attrIgnoreCase(it, "url").trim() }?.takeIf(String::isNotEmpty)
+                ?: mediaContent?.let { attrIgnoreCase(it, "url").trim() }?.takeIf(String::isNotEmpty)
                 ?: ""
             if (epTitle.isBlank() && audioUrl.isBlank()) return@mapIndexedNotNull null
             val guid = firstDirectChildText(item, "guid").orEmpty()
@@ -125,7 +129,7 @@ object RssFeedParser {
             val epArtwork = extractRssImage(item).ifBlank { artwork }
             val durationMs = parseDurationMs(
                 firstDirectChildText(item, "duration", namespaceHint = "itunes")
-                    ?: mediaContent?.getAttribute("duration")
+                    ?: mediaContent?.let { attrIgnoreCase(it, "duration") }
                     ?: ""
             )
             val pubDateMs = parseRssDateMs(
@@ -133,18 +137,18 @@ object RssFeedParser {
                     ?: firstDirectChildText(item, "date")
                     ?: ""
             )
-            val fileSize = enclosure?.getAttribute("length")?.trim()?.toLongOrNull()?.coerceAtLeast(0L)
-                ?: mediaContent?.getAttribute("fileSize")?.trim()?.toLongOrNull()?.coerceAtLeast(0L)
+            val fileSize = enclosure?.let { attrIgnoreCase(it, "length").trim().toLongOrNull()?.coerceAtLeast(0L) }
+                ?: mediaContent?.let { attrIgnoreCase(it, "fileSize").trim().toLongOrNull()?.coerceAtLeast(0L) }
                 ?: 0L
-            val chaptersUrl = directChildren(item, "chapters")
-                .firstOrNull { it.getAttribute("url").isNotBlank() }
-                ?.getAttribute("url")
-                ?.trim()
-                .orEmpty()
+            val chaptersUrl = extractChaptersUrl(item)
             val episodeId = episodeIdFor(showId, guid, audioUrl, epTitle.ifBlank { "ep-$index" })
             val inlineChapters = ChapterParser.extractPodloveChapters(item)
             if (inlineChapters.isNotEmpty()) {
-                chaptersMap[episodeId] = inlineChapters
+                chaptersMap.putIfAbsent(episodeId, inlineChapters)
+            }
+            val transcriptRefs = extractTranscriptRefs(item)
+            if (transcriptRefs.isNotEmpty()) {
+                transcriptsMap.putIfAbsent(episodeId, transcriptRefs)
             }
             PodcastItem(
                 id = episodeId,
@@ -163,7 +167,7 @@ object RssFeedParser {
                 chaptersUrl = chaptersUrl,
                 fileSizeBytes = fileSize
             )
-        }.sortedByDescending { it.pubDateMs }
+        }.distinctBy { it.id }.sortedByDescending { it.pubDateMs }
 
         val show = PodcastItem(
             id = showId,
@@ -186,7 +190,8 @@ object RssFeedParser {
             episodes = episodes,
             chaptersByEpisodeId = chaptersMap,
             language = language,
-            redirectUrl = redirectUrl
+            redirectUrl = redirectUrl,
+            transcriptsByEpisodeId = transcriptsMap
         )
     }
 
@@ -213,16 +218,19 @@ object RssFeedParser {
         val language = root.getAttribute("xml:lang").orEmpty()
 
         val chaptersMap = linkedMapOf<String, List<EpisodeChapter>>()
+        val transcriptsMap = linkedMapOf<String, List<TranscriptRef>>()
         val episodes = directChildren(root, "entry").mapIndexedNotNull { index, entry ->
             val epTitle = firstDirectChildText(entry, "title")?.let(::cleanPlainText).orEmpty()
-            val enclosureLink = directChildren(entry, "link").firstOrNull {
-                it.getAttribute("rel").equals("enclosure", ignoreCase = true) && it.getAttribute("href").isNotBlank()
+            val enclosureLinks = directChildren(entry, "link").filter {
+                attrIgnoreCase(it, "rel").equals("enclosure", ignoreCase = true) &&
+                    attrIgnoreCase(it, "href").isNotBlank()
             }
-            val mediaContent = directChildren(entry, "content").firstOrNull {
-                it.getAttribute("url").isNotBlank()
-            }
-            val audioUrl = enclosureLink?.getAttribute("href")?.trim()?.takeIf(String::isNotEmpty)
-                ?: mediaContent?.getAttribute("url")?.trim()?.takeIf(String::isNotEmpty)
+            val enclosureLink = enclosureLinks.firstOrNull {
+                attrIgnoreCase(it, "type").startsWith("audio/", ignoreCase = true)
+            } ?: enclosureLinks.firstOrNull()
+            val mediaContent = selectAudioMediaContent(entry)
+            val audioUrl = enclosureLink?.let { attrIgnoreCase(it, "href").trim() }?.takeIf(String::isNotEmpty)
+                ?: mediaContent?.let { attrIgnoreCase(it, "url").trim() }?.takeIf(String::isNotEmpty)
                 ?: ""
             if (epTitle.isBlank() && audioUrl.isBlank()) return@mapIndexedNotNull null
             val guid = firstDirectChildText(entry, "id").orEmpty()
@@ -243,7 +251,7 @@ object RssFeedParser {
             val epArtwork = extractRssImage(entry).ifBlank { artwork }
             val durationMs = parseDurationMs(
                 firstDirectChildText(entry, "duration", namespaceHint = "itunes")
-                    ?: mediaContent?.getAttribute("duration")
+                    ?: mediaContent?.let { attrIgnoreCase(it, "duration") }
                     ?: ""
             )
             val pubDateMs = parseRssDateMs(
@@ -251,16 +259,16 @@ object RssFeedParser {
                     ?: firstDirectChildText(entry, "updated")
                     ?: ""
             )
-            val fileSize = enclosureLink?.getAttribute("length")?.trim()?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
-            val chaptersUrl = directChildren(entry, "chapters")
-                .firstOrNull { it.getAttribute("url").isNotBlank() }
-                ?.getAttribute("url")
-                ?.trim()
-                .orEmpty()
+            val fileSize = enclosureLink?.let { attrIgnoreCase(it, "length").trim().toLongOrNull()?.coerceAtLeast(0L) } ?: 0L
+            val chaptersUrl = extractChaptersUrl(entry)
             val episodeId = episodeIdFor(showId, guid, audioUrl, epTitle.ifBlank { "entry-$index" })
             val inlineChapters = ChapterParser.extractPodloveChapters(entry)
             if (inlineChapters.isNotEmpty()) {
-                chaptersMap[episodeId] = inlineChapters
+                chaptersMap.putIfAbsent(episodeId, inlineChapters)
+            }
+            val transcriptRefs = extractTranscriptRefs(entry)
+            if (transcriptRefs.isNotEmpty()) {
+                transcriptsMap.putIfAbsent(episodeId, transcriptRefs)
             }
             PodcastItem(
                 id = episodeId,
@@ -279,7 +287,7 @@ object RssFeedParser {
                 chaptersUrl = chaptersUrl,
                 fileSizeBytes = fileSize
             )
-        }.sortedByDescending { it.pubDateMs }
+        }.distinctBy { it.id }.sortedByDescending { it.pubDateMs }
 
         val show = PodcastItem(
             id = showId,
@@ -301,25 +309,28 @@ object RssFeedParser {
             show = show,
             episodes = episodes,
             chaptersByEpisodeId = chaptersMap,
-            language = language
+            language = language,
+            transcriptsByEpisodeId = transcriptsMap
         )
     }
 
     fun parseDurationMs(raw: String): Long {
-        val cleaned = raw.trim()
+        val cleaned = raw.trim().replace('：', ':')
         if (cleaned.isBlank()) return 0L
         if (':' in cleaned) {
             val parts = cleaned.split(':').map { it.trim() }
             val numbers = parts.map { it.toDoubleOrNull() ?: return 0L }
+            if (numbers.any { !it.isFinite() || it < 0.0 }) return 0L
             val seconds = when (numbers.size) {
                 2 -> numbers[0] * 60.0 + numbers[1]
                 3 -> numbers[0] * 3600.0 + numbers[1] * 60.0 + numbers[2]
                 else -> return 0L
             }
-            return (seconds * 1_000.0).toLong().coerceAtLeast(0L)
+            return Math.round(seconds * 1_000.0).coerceAtLeast(0L)
         }
-        val seconds = timeFractionRegex.find(cleaned)?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: return 0L
-        return (seconds * 1_000.0).toLong().coerceAtLeast(0L)
+        val seconds = durationSecondsRegex.matchEntire(cleaned)?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: return 0L
+        if (!seconds.isFinite() || seconds < 0.0) return 0L
+        return Math.round(seconds * 1_000.0).coerceAtLeast(0L)
     }
 
     fun parseRssDateMs(raw: String): Long {
@@ -329,18 +340,23 @@ object RssFeedParser {
         runCatching { return OffsetDateTime.parse(cleaned).toInstant().toEpochMilli() }
         runCatching { return ZonedDateTime.parse(cleaned, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli() }
         val normalized = cleaned
-            .replace(Regex("\\s+"), " ")
-            .replace("Sept ", "Sep ")
-            .replace(Regex("\\bUT\\b"), "GMT")
+            .replace(whitespaceRegex, " ")
+            .replace(septMonthRegex, "Sep")
+            .replace(utZoneRegex, "GMT")
         for (formatter in fallbackDateFormatters) {
             runCatching { return ZonedDateTime.parse(normalized, formatter).toInstant().toEpochMilli() }
             runCatching { return OffsetDateTime.parse(normalized, formatter).toInstant().toEpochMilli() }
         }
-        val withoutWeekday = normalized.substringAfter(", ", normalized)
+        val withoutWeekday = normalized.substringAfter(',', normalized).trim()
         if (withoutWeekday != normalized) {
             for (formatter in fallbackDateFormatters) {
                 runCatching { return ZonedDateTime.parse(withoutWeekday, formatter).toInstant().toEpochMilli() }
                 runCatching { return OffsetDateTime.parse(withoutWeekday, formatter).toInstant().toEpochMilli() }
+            }
+        }
+        for (candidate in listOf(normalized, withoutWeekday).distinct()) {
+            for (formatter in fallbackDateFormatters) {
+                runCatching { return LocalDateTime.parse(candidate, formatter).toInstant(ZoneOffset.UTC).toEpochMilli() }
             }
         }
         return 0L
@@ -349,36 +365,105 @@ object RssFeedParser {
     private val fallbackDateFormatters: List<DateTimeFormatter> = listOf(
         DateTimeFormatterBuilder()
             .parseCaseInsensitive()
-            .optionalStart().appendPattern("EEE, ").optionalEnd()
+            .optionalStart().appendPattern("EEE,").optionalEnd()
+            .optionalStart().appendLiteral(' ').optionalEnd()
             .appendPattern("d MMM yyyy HH:mm")
             .optionalStart().appendPattern(":ss").optionalEnd()
             .optionalStart().appendFraction(ChronoField.MILLI_OF_SECOND, 1, 3, true).optionalEnd()
-            .appendLiteral(' ')
-            .optionalStart().appendOffset("+HHMM", "GMT").optionalEnd()
-            .optionalStart().appendZoneText(java.time.format.TextStyle.SHORT).optionalEnd()
+            .optionalStart()
+                .appendLiteral(' ')
+                .optionalStart().appendOffset("+HHMM", "GMT").optionalEnd()
+                .optionalStart().appendOffset("+HH:MM", "Z").optionalEnd()
+                .optionalStart().appendZoneText(java.time.format.TextStyle.SHORT).optionalEnd()
+            .optionalEnd()
             .toFormatter(Locale.US),
         DateTimeFormatterBuilder()
             .parseCaseInsensitive()
-            .optionalStart().appendPattern("EEE, ").optionalEnd()
-            .appendPattern("d MMM yyyy HH:mm:ss zzz")
+            .optionalStart().appendPattern("EEE,").optionalEnd()
+            .optionalStart().appendLiteral(' ').optionalEnd()
+            .appendPattern("d MMMM yyyy HH:mm")
+            .optionalStart().appendPattern(":ss").optionalEnd()
+            .optionalStart()
+                .appendLiteral(' ')
+                .optionalStart().appendOffset("+HHMM", "GMT").optionalEnd()
+                .optionalStart().appendOffset("+HH:MM", "Z").optionalEnd()
+                .optionalStart().appendZoneText(java.time.format.TextStyle.SHORT).optionalEnd()
+            .optionalEnd()
+            .toFormatter(Locale.US),
+        DateTimeFormatterBuilder()
+            .parseCaseInsensitive()
+            .appendPattern("yyyy-MM-dd")
+            .optionalStart().appendLiteral('T').optionalEnd()
+            .optionalStart().appendLiteral(' ').optionalEnd()
+            .appendPattern("HH:mm")
+            .optionalStart().appendPattern(":ss").optionalEnd()
+            .optionalStart().appendFraction(ChronoField.MILLI_OF_SECOND, 1, 3, true).optionalEnd()
+            .optionalStart().appendLiteral(' ').optionalEnd()
+            .optionalStart().appendOffset("+HHMM", "Z").optionalEnd()
+            .optionalStart().appendOffset("+HH:MM", "Z").optionalEnd()
+            .optionalStart().appendZoneText(java.time.format.TextStyle.SHORT).optionalEnd()
             .toFormatter(Locale.US),
         DateTimeFormatter.ISO_DATE_TIME
     )
 
+    private fun selectAudioEnclosure(item: Element): Element? {
+        val enclosures = directChildren(item, "enclosure").filter { attrIgnoreCase(it, "url").isNotBlank() }
+        if (enclosures.isEmpty()) return null
+        return enclosures.firstOrNull { attrIgnoreCase(it, "type").startsWith("audio/", ignoreCase = true) }
+            ?: enclosures.firstOrNull { !attrIgnoreCase(it, "type").startsWith("image/", ignoreCase = true) }
+            ?: enclosures.first()
+    }
+
+    private fun selectAudioMediaContent(parent: Element): Element? {
+        val media = directChildren(parent, "content").filter { attrIgnoreCase(it, "url").isNotBlank() }
+        if (media.isEmpty()) return null
+        return media.firstOrNull {
+            attrIgnoreCase(it, "medium").equals("audio", ignoreCase = true) ||
+                attrIgnoreCase(it, "type").startsWith("audio/", ignoreCase = true)
+        } ?: media.firstOrNull {
+            !attrIgnoreCase(it, "medium").equals("image", ignoreCase = true) &&
+                !attrIgnoreCase(it, "type").startsWith("image/", ignoreCase = true)
+        }
+    }
+
+    private fun extractChaptersUrl(parent: Element): String {
+        val candidates = directChildren(parent, "chapters").filter { attrIgnoreCase(it, "url").isNotBlank() }
+        val preferred = candidates.firstOrNull {
+            attrIgnoreCase(it, "type").contains("json", ignoreCase = true)
+        } ?: candidates.firstOrNull()
+        return preferred?.let { attrIgnoreCase(it, "url").trim() }.orEmpty()
+    }
+
+    private fun extractTranscriptRefs(parent: Element): List<TranscriptRef> =
+        directChildren(parent, "transcript").mapNotNull { node ->
+            val url = attrIgnoreCase(node, "url").trim()
+                .ifBlank { attrIgnoreCase(node, "href").trim() }
+            if (url.isEmpty()) null else TranscriptRef(
+                url = url,
+                type = attrIgnoreCase(node, "type").trim().takeIf(String::isNotEmpty)?.lowercase(Locale.ROOT),
+                language = attrIgnoreCase(node, "language").trim().takeIf(String::isNotEmpty)
+            )
+        }
+
     private fun extractRssImage(parent: Element): String {
         val itunesImage = directChildren(parent, "image")
-            .firstOrNull { it.getAttribute("href").isNotBlank() }
-            ?.getAttribute("href")
-            ?.trim()
+            .firstOrNull { attrIgnoreCase(it, "href").isNotBlank() }
+            ?.let { attrIgnoreCase(it, "href").trim() }
         if (!itunesImage.isNullOrBlank()) return itunesImage
         val mediaThumb = directChildren(parent, "thumbnail")
-            .firstOrNull { it.getAttribute("url").isNotBlank() }
-            ?.getAttribute("url")
-            ?.trim()
+            .firstOrNull { attrIgnoreCase(it, "url").isNotBlank() }
+            ?.let { attrIgnoreCase(it, "url").trim() }
         if (!mediaThumb.isNullOrBlank()) return mediaThumb
         val rssImage = directChildren(parent, "image")
             .firstNotNullOfOrNull { firstDirectChildText(it, "url") }
-        return rssImage.orEmpty()
+        if (!rssImage.isNullOrBlank()) return rssImage
+        return directChildren(parent, "image")
+            .firstNotNullOfOrNull { el ->
+                el.textContent?.trim()?.takeIf {
+                    it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
+                }
+            }
+            .orEmpty()
     }
 
     private fun parseXml(value: String): Document {
@@ -392,6 +477,37 @@ object RssFeedParser {
             runCatching { setAttribute("http://javax.xml.XMLConstants/property/accessExternalSchema", "") }
         }
         return factory.newDocumentBuilder().parse(org.xml.sax.InputSource(StringReader(value)))
+    }
+
+    internal fun stripInvalidXmlChars(raw: String): String {
+        var needsClean = false
+        for (ch in raw) {
+            if (ch < ' ' && ch != '\t' && ch != '\n' && ch != '\r') {
+                needsClean = true
+                break
+            }
+        }
+        if (!needsClean) return raw
+        return buildString(raw.length) {
+            for (ch in raw) {
+                if (ch >= ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+                    append(ch)
+                }
+            }
+        }
+    }
+
+    private fun attrIgnoreCase(element: Element, name: String): String {
+        val direct = element.getAttribute(name)
+        if (direct.isNotEmpty()) return direct
+        val attrs = element.attributes
+        for (i in 0 until attrs.length) {
+            val item = attrs.item(i)
+            if (item.nodeName.equals(name, ignoreCase = true)) {
+                return item.nodeValue.orEmpty()
+            }
+        }
+        return ""
     }
 
     private fun localName(element: Element): String =
@@ -444,6 +560,14 @@ object RssFeedParser {
         .replace("&apos;", "'")
         .replace("&#39;", "'")
         .replace("&nbsp;", " ")
+        .replace("&ndash;", "–")
+        .replace("&mdash;", "—")
+        .replace(numericEntityRegex) { match ->
+            val hex = match.groupValues[1]
+            val dec = match.groupValues[2]
+            val code = if (hex.isNotEmpty()) hex.toIntOrNull(16) else dec.toIntOrNull()
+            code?.takeIf { Character.isValidCodePoint(it) }?.let { String(Character.toChars(it)) } ?: match.value
+        }
         .replace(whitespaceRegex, " ")
         .trim()
 
@@ -458,19 +582,63 @@ object RssFeedParser {
 
 internal object RssFeedHttp {
     private const val maxFeedBytes = 12 * 1024 * 1024
+    private val explicitSchemePrefix = Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*:""")
+    private val hostWithPortPrefix = Regex("""^[^/:?#]+:\d+(?:[/?#]|$)""")
+    private val trailingHttpPortRegex = Regex(":80$")
 
     fun normalizePublicHttpsUrl(raw: String): String {
         val trimmed = raw.trim()
         require(trimmed.isNotBlank()) { "请输入 RSS 订阅地址" }
+        val upgradedFromLegacyScheme: Boolean
         val candidate = when {
-            trimmed.startsWith("https://", ignoreCase = true) -> trimmed
-            trimmed.startsWith("http://", ignoreCase = true) -> "https://" + trimmed.substring(7)
-            trimmed.startsWith("feed://", ignoreCase = true) -> "https://" + trimmed.substring(7)
-            trimmed.startsWith("podcast://", ignoreCase = true) -> "https://" + trimmed.substring(10)
-            trimmed.startsWith("itpc://", ignoreCase = true) -> "https://" + trimmed.substring(7)
-            else -> "https://$trimmed"
+            trimmed.startsWith("https://", ignoreCase = true) -> {
+                upgradedFromLegacyScheme = false
+                "https://" + trimmed.substring(8)
+            }
+            trimmed.startsWith("http://", ignoreCase = true) -> {
+                upgradedFromLegacyScheme = true
+                "https://" + trimmed.substring(7)
+            }
+            trimmed.startsWith("feed:https://", ignoreCase = true) -> {
+                upgradedFromLegacyScheme = false
+                "https://" + trimmed.substring(13)
+            }
+            trimmed.startsWith("feed:http://", ignoreCase = true) -> {
+                upgradedFromLegacyScheme = true
+                "https://" + trimmed.substring(12)
+            }
+            trimmed.startsWith("feed://", ignoreCase = true) -> {
+                upgradedFromLegacyScheme = true
+                "https://" + trimmed.substring(7)
+            }
+            trimmed.startsWith("podcast://", ignoreCase = true) -> {
+                upgradedFromLegacyScheme = true
+                "https://" + trimmed.substring(10)
+            }
+            trimmed.startsWith("itpc://", ignoreCase = true) -> {
+                upgradedFromLegacyScheme = true
+                "https://" + trimmed.substring(7)
+            }
+            explicitSchemePrefix.containsMatchIn(trimmed) && !hostWithPortPrefix.containsMatchIn(trimmed) -> {
+                throw IllegalArgumentException("不支持的订阅地址协议")
+            }
+            else -> {
+                upgradedFromLegacyScheme = false
+                "https://$trimmed"
+            }
         }
-        return PublicSubtitleHttp.requirePublicHttps(candidate)
+        val normalized = if (upgradedFromLegacyScheme) stripDefaultHttpPort(candidate) else candidate
+        return PublicSubtitleHttp.requirePublicHttps(normalized)
+    }
+
+    private fun stripDefaultHttpPort(url: String): String {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return url
+        if (uri.port != 80 || uri.host.isNullOrBlank()) return url
+        val authority = uri.rawAuthority?.replace(trailingHttpPortRegex, "") ?: return url
+        val path = uri.rawPath.orEmpty()
+        val query = uri.rawQuery?.let { "?$it" }.orEmpty()
+        val fragment = uri.rawFragment?.let { "#$it" }.orEmpty()
+        return "${uri.scheme}://$authority$path$query$fragment"
     }
 
     fun fetchAndParse(url: String): ParsedRssFeed {

@@ -1,15 +1,18 @@
 package dev.podcast.nativeapp
 
 import android.content.Context
-import android.util.AtomicFile
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -54,118 +57,289 @@ data class LocalLibrarySnapshot(
     val showFilterMode: ShowFilterMode = ShowFilterMode.ALL
 )
 
+internal data class ShowArchive(
+    val episodes: List<PodcastItem> = emptyList(),
+    val chaptersByEpisodeId: Map<String, List<EpisodeChapter>> = emptyMap()
+)
+
 internal interface LocalLibraryPersistence {
     fun load(): LocalLibrarySnapshot
     fun save(data: LocalLibrarySnapshot, requireVerified: Boolean)
+    fun save(
+        data: LocalLibrarySnapshot,
+        requireVerified: Boolean,
+        changedShowIds: Set<String>,
+        removedShowIds: Set<String>
+    ) {
+        save(data, requireVerified)
+    }
 }
+
+private class RssLibraryIndex(val subscriptions: List<RssSubscription>) {
+    val subByShowId: Map<String, RssSubscription>
+    val subByCanonicalKey: Map<String, RssSubscription>
+    val episodeById: Map<String, PodcastItem>
+    val chaptersByEpisodeId: Map<String, List<EpisodeChapter>>
+    val latestEpisodeMsByShowId: Map<String, Long>
+
+    val sortedRssEpisodes: List<PodcastItem> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        subscriptions
+            .flatMap { it.episodes }
+            .sortedByDescending { it.pubDateMs }
+    }
+
+    init {
+        val byShow = HashMap<String, RssSubscription>(subscriptions.size * 2 + 4)
+        val byKey = HashMap<String, RssSubscription>(subscriptions.size * 2 + 4)
+        var totalEpisodes = 0
+        var totalChapterEntries = 0
+        for (sub in subscriptions) {
+            totalEpisodes += sub.episodes.size
+            totalChapterEntries += sub.chaptersByEpisodeId.size
+        }
+        val episodes = HashMap<String, PodcastItem>((totalEpisodes * 4 / 3) + 16)
+        val chapters = HashMap<String, List<EpisodeChapter>>((totalChapterEntries * 4 / 3) + 16)
+        val latestMs = HashMap<String, Long>(subscriptions.size * 2 + 4)
+
+        for (sub in subscriptions) {
+            byShow.putIfAbsent(sub.show.id, sub)
+            byKey.putIfAbsent(rssSubscriptionKey(sub.feedUrl), sub)
+            var maxPubDate = Long.MIN_VALUE
+            for (ep in sub.episodes) {
+                episodes.putIfAbsent(ep.id, ep)
+                if (ep.pubDateMs > maxPubDate) {
+                    maxPubDate = ep.pubDateMs
+                }
+            }
+            latestMs[sub.show.id] = if (sub.episodes.isEmpty()) sub.show.pubDateMs else maxPubDate
+            for ((epId, list) in sub.chaptersByEpisodeId) {
+                if (list.isNotEmpty()) {
+                    chapters.putIfAbsent(epId, list)
+                }
+            }
+        }
+        subByShowId = byShow
+        subByCanonicalKey = byKey
+        episodeById = episodes
+        chaptersByEpisodeId = chapters
+        latestEpisodeMsByShowId = latestMs
+    }
+}
+
+private class LibraryIndex(
+    private val rssIndex: RssLibraryIndex,
+    private val savedEpisodeById: Map<String, PodcastItem>,
+    private val historyEpisodeById: Map<String, PodcastItem>,
+    val followedShowIds: Set<String>,
+    val savedEpisodeIds: Set<String>,
+    val allLocalShows: List<PodcastItem>,
+    val allTags: List<String>,
+    val tagsByShowId: Map<String, List<String>>
+) {
+    val subByShowId: Map<String, RssSubscription> get() = rssIndex.subByShowId
+    val subByCanonicalKey: Map<String, RssSubscription> get() = rssIndex.subByCanonicalKey
+    val chaptersByEpisodeId: Map<String, List<EpisodeChapter>> get() = rssIndex.chaptersByEpisodeId
+    val latestEpisodeMsByShowId: Map<String, Long> get() = rssIndex.latestEpisodeMsByShowId
+    val sortedRssEpisodes: List<PodcastItem> get() = rssIndex.sortedRssEpisodes
+
+    fun findEpisode(episodeId: String): PodcastItem? =
+        rssIndex.episodeById[episodeId]
+            ?: savedEpisodeById[episodeId]
+            ?: historyEpisodeById[episodeId]
+
+    companion object {
+        fun build(
+            snapshot: LocalLibrarySnapshot,
+            previousSnapshot: LocalLibrarySnapshot? = null,
+            previousIndex: LibraryIndex? = null
+        ): LibraryIndex {
+            val prevSnap = previousSnapshot
+            val prevIdx = previousIndex
+            val rssUnchanged = prevSnap != null &&
+                prevIdx != null &&
+                snapshot.rssSubscriptions === prevSnap.rssSubscriptions
+            val rssIndex = if (rssUnchanged) {
+                prevIdx!!.rssIndex
+            } else {
+                RssLibraryIndex(snapshot.rssSubscriptions)
+            }
+
+            val savedUnchanged = prevSnap != null &&
+                prevIdx != null &&
+                snapshot.localSavedEpisodes === prevSnap.localSavedEpisodes
+            val savedEpisodeById = if (savedUnchanged) {
+                prevIdx!!.savedEpisodeById
+            } else {
+                HashMap<String, PodcastItem>((snapshot.localSavedEpisodes.size * 4 / 3) + 4).apply {
+                    for (ep in snapshot.localSavedEpisodes) {
+                        putIfAbsent(ep.id, ep)
+                    }
+                }
+            }
+            val savedEpisodeIds = if (savedUnchanged) {
+                prevIdx!!.savedEpisodeIds
+            } else {
+                savedEpisodeById.keys
+            }
+
+            val historyEpisodeById = if (prevSnap != null && prevIdx != null && snapshot.playbackHistory === prevSnap.playbackHistory) {
+                prevIdx.historyEpisodeById
+            } else {
+                HashMap<String, PodcastItem>((snapshot.playbackHistory.size * 4 / 3) + 4).apply {
+                    for (entry in snapshot.playbackHistory) {
+                        putIfAbsent(entry.episode.id, entry.episode)
+                    }
+                }
+            }
+
+            val showsUnchanged = rssUnchanged &&
+                snapshot.localFollowedShows === prevSnap!!.localFollowedShows
+            val followedShowIds = if (showsUnchanged) {
+                prevIdx!!.followedShowIds
+            } else {
+                HashSet<String>(
+                    ((snapshot.rssSubscriptions.size + snapshot.localFollowedShows.size) * 4 / 3) + 4
+                ).apply {
+                    for (sub in snapshot.rssSubscriptions) add(sub.show.id)
+                    for (show in snapshot.localFollowedShows) add(show.id)
+                }
+            }
+            val allLocalShows = if (showsUnchanged) {
+                prevIdx!!.allLocalShows
+            } else {
+                val merged = LinkedHashMap<String, PodcastItem>(
+                    ((snapshot.rssSubscriptions.size + snapshot.localFollowedShows.size) * 4 / 3) + 4
+                )
+                snapshot.rssSubscriptions.sortedByDescending { it.subscribedAtMs }.forEach {
+                    merged[it.show.id] = it.show
+                }
+                snapshot.localFollowedShows.forEach {
+                    merged.putIfAbsent(it.id, it)
+                }
+                merged.values.toList()
+            }
+
+            val settingsUnchanged = prevSnap != null &&
+                prevIdx != null &&
+                snapshot.showSettings === prevSnap.showSettings
+            val tagsByShowId = if (settingsUnchanged) {
+                prevIdx!!.tagsByShowId
+            } else {
+                snapshot.showSettings.mapValues { it.value.tags }
+            }
+            val allTags = if (settingsUnchanged) {
+                prevIdx!!.allTags
+            } else {
+                snapshot.showSettings.values
+                    .flatMap { it.tags }
+                    .map(String::trim)
+                    .filter(String::isNotBlank)
+                    .distinct()
+                    .sorted()
+            }
+
+            return LibraryIndex(
+                rssIndex = rssIndex,
+                savedEpisodeById = savedEpisodeById,
+                historyEpisodeById = historyEpisodeById,
+                followedShowIds = followedShowIds,
+                savedEpisodeIds = savedEpisodeIds,
+                allLocalShows = allLocalShows,
+                allTags = allTags,
+                tagsByShowId = tagsByShowId
+            )
+        }
+    }
+}
+
+private class StoreState(
+    val snapshot: LocalLibrarySnapshot,
+    val index: LibraryIndex
+)
 
 class LocalPodcastStore internal constructor(private val persistence: LocalLibraryPersistence) {
     constructor(context: Context) : this(
-        AtomicLibraryPersistence(File(File(context.filesDir, "local-library").apply { mkdirs() }, "library-v1.json"))
+        SplitFileLibraryPersistence(File(context.filesDir, "local-library").apply { mkdirs() })
     )
 
     private val lock = Any()
 
     @Volatile
-    private var snapshot: LocalLibrarySnapshot = persistence.load()
+    private var state: StoreState = persistence.load().let { loaded ->
+        StoreState(snapshot = loaded, index = LibraryIndex.build(loaded))
+    }
 
     private val _revision = MutableStateFlow(0)
     val revision: StateFlow<Int> = _revision.asStateFlow()
 
-    fun current(): LocalLibrarySnapshot = snapshot
+    fun current(): LocalLibrarySnapshot = state.snapshot
 
-    fun rssSubscriptions(): List<RssSubscription> = snapshot.rssSubscriptions
+    fun rssSubscriptions(): List<RssSubscription> = state.snapshot.rssSubscriptions
 
     fun findRssSubscription(showId: String): RssSubscription? =
-        snapshot.rssSubscriptions.firstOrNull { it.show.id == showId }
+        state.index.subByShowId[showId]
 
-    fun findRssByUrl(feedUrl: String): RssSubscription? {
-        val key = rssSubscriptionKey(feedUrl)
-        return snapshot.rssSubscriptions.firstOrNull { rssSubscriptionKey(it.feedUrl) == key }
-    }
+    fun findRssByUrl(feedUrl: String): RssSubscription? =
+        state.index.subByCanonicalKey[rssSubscriptionKey(feedUrl)]
 
     fun isRssSubscribed(feedUrl: String): Boolean = findRssByUrl(feedUrl) != null
 
     fun isLocallyFollowed(showId: String): Boolean =
-        snapshot.rssSubscriptions.any { it.show.id == showId } ||
-            snapshot.localFollowedShows.any { it.id == showId }
+        showId in state.index.followedShowIds
 
     fun isLocallySaved(episodeId: String): Boolean =
-        snapshot.localSavedEpisodes.any { it.id == episodeId }
+        episodeId in state.index.savedEpisodeIds
 
-    fun allLocalShows(): List<PodcastItem> {
-        val merged = linkedMapOf<String, PodcastItem>()
-        snapshot.rssSubscriptions.sortedByDescending { it.subscribedAtMs }.forEach {
-            merged[it.show.id] = it.show
-        }
-        snapshot.localFollowedShows.forEach {
-            merged.putIfAbsent(it.id, it)
-        }
-        return merged.values.toList()
-    }
+    fun allLocalShows(): List<PodcastItem> = state.index.allLocalShows
 
     fun allRssLatestEpisodes(limit: Int = 120): List<PodcastItem> =
-        snapshot.rssSubscriptions
-            .flatMap { it.episodes }
-            .sortedByDescending { it.pubDateMs }
-            .take(limit)
+        state.index.sortedRssEpisodes.take(limit)
 
     fun episodesForRssShow(showId: String): List<PodcastItem> =
         findRssSubscription(showId)?.episodes.orEmpty()
 
-    fun findEpisode(episodeId: String): PodcastItem? {
-        snapshot.rssSubscriptions.forEach { sub ->
-            sub.episodes.firstOrNull { it.id == episodeId }?.let { return it }
-        }
-        snapshot.localSavedEpisodes.firstOrNull { it.id == episodeId }?.let { return it }
-        snapshot.playbackHistory.firstOrNull { it.episode.id == episodeId }?.let { return it.episode }
-        return null
-    }
+    fun findEpisode(episodeId: String): PodcastItem? =
+        state.index.findEpisode(episodeId)
 
-    fun chaptersForEpisode(episodeId: String): List<EpisodeChapter> {
-        snapshot.rssSubscriptions.forEach { sub ->
-            sub.chaptersByEpisodeId[episodeId]?.let { if (it.isNotEmpty()) return it }
-        }
-        return emptyList()
-    }
+    fun chaptersForEpisode(episodeId: String): List<EpisodeChapter> =
+        state.index.chaptersByEpisodeId[episodeId].orEmpty()
 
     fun showSettings(showId: String): ShowSettings =
-        snapshot.showSettings[showId] ?: ShowSettings(showId)
+        state.snapshot.showSettings[showId] ?: ShowSettings(showId)
 
-    fun allTags(): List<String> =
-        snapshot.showSettings.values
-            .flatMap { it.tags }
-            .map(String::trim)
-            .filter(String::isNotBlank)
-            .distinct()
-            .sorted()
+    fun allTags(): List<String> = state.index.allTags
 
-    fun tagsByShowId(): Map<String, List<String>> =
-        snapshot.showSettings.mapValues { it.value.tags }
+    fun tagsByShowId(): Map<String, List<String>> = state.index.tagsByShowId
 
-    fun latestEpisodeMsByShowId(): Map<String, Long> =
-        snapshot.rssSubscriptions.associate { sub ->
-            sub.show.id to (sub.episodes.maxOfOrNull { it.pubDateMs } ?: sub.show.pubDateMs)
-        }
+    fun latestEpisodeMsByShowId(): Map<String, Long> = state.index.latestEpisodeMsByShowId
 
     fun upsertRssSubscription(parsed: ParsedRssFeed, groupTag: String = "", nowMs: Long = System.currentTimeMillis()): RssSubscription {
         val key = rssSubscriptionKey(parsed.feedUrl)
         fun matches(subscription: RssSubscription): Boolean =
             rssSubscriptionKey(subscription.feedUrl) == key || subscription.show.id == parsed.show.id
-        lateinit var saved: RssSubscription
-        mutate(requireSaved = true) { current ->
-            saved = buildRssSubscription(parsed, current.rssSubscriptions.firstOrNull(::matches), nowMs)
-            val updatedList = listOf(saved) + current.rssSubscriptions.filterNot(::matches)
+        synchronized(lock) {
+            val current = state
+            val matched = current.snapshot.rssSubscriptions.filter(::matches)
+            val saved = buildRssSubscription(parsed, matched.firstOrNull(), nowMs)
+            val updatedList = listOf(saved) + current.snapshot.rssSubscriptions.filterNot(::matches)
             val nextSettings = if (groupTag.isNotBlank()) {
-                val old = current.showSettings[saved.show.id] ?: ShowSettings(saved.show.id)
+                val old = current.snapshot.showSettings[saved.show.id] ?: ShowSettings(saved.show.id)
                 val nextTags = (old.tags + groupTag.trim()).distinct()
-                current.showSettings + (saved.show.id to old.copy(tags = nextTags))
+                current.snapshot.showSettings + (saved.show.id to old.copy(tags = nextTags))
             } else {
-                current.showSettings
+                current.snapshot.showSettings
             }
-            current.copy(rssSubscriptions = updatedList, showSettings = nextSettings)
+            val next = current.snapshot.copy(rssSubscriptions = updatedList, showSettings = nextSettings)
+            val removedIds = matched.map { it.show.id }.filter { it != saved.show.id }.toSet()
+            commitLocked(
+                previous = current,
+                next = next,
+                requireSaved = true,
+                changedShowIds = setOf(saved.show.id),
+                removedShowIds = removedIds
+            )
+            return saved
         }
-        return saved
     }
 
     fun recordRssRefreshError(showId: String, error: String) {
@@ -179,9 +353,19 @@ class LocalPodcastStore internal constructor(private val persistence: LocalLibra
     }
 
     fun removeRssSubscription(showId: String) {
-        mutate { current ->
-            current.copy(
-                rssSubscriptions = current.rssSubscriptions.filterNot { it.show.id == showId }
+        synchronized(lock) {
+            val current = state
+            val hadSubscription = current.index.subByShowId.containsKey(showId)
+            val nextRss = if (hadSubscription) {
+                current.snapshot.rssSubscriptions.filterNot { it.show.id == showId }
+            } else {
+                current.snapshot.rssSubscriptions
+            }
+            commitLocked(
+                previous = current,
+                next = current.snapshot.copy(rssSubscriptions = nextRss),
+                requireSaved = false,
+                removedShowIds = if (hadSubscription) setOf(showId) else emptySet()
             )
         }
     }
@@ -194,10 +378,23 @@ class LocalPodcastStore internal constructor(private val persistence: LocalLibra
     }
 
     fun unfollowLocalShow(showId: String) {
-        mutate { current ->
-            current.copy(
-                rssSubscriptions = current.rssSubscriptions.filterNot { it.show.id == showId },
-                localFollowedShows = current.localFollowedShows.filterNot { it.id == showId }
+        synchronized(lock) {
+            val current = state
+            val hadSubscription = current.index.subByShowId.containsKey(showId)
+            val nextRss = if (hadSubscription) {
+                current.snapshot.rssSubscriptions.filterNot { it.show.id == showId }
+            } else {
+                current.snapshot.rssSubscriptions
+            }
+            val next = current.snapshot.copy(
+                rssSubscriptions = nextRss,
+                localFollowedShows = current.snapshot.localFollowedShows.filterNot { it.id == showId }
+            )
+            commitLocked(
+                previous = current,
+                next = next,
+                requireSaved = false,
+                removedShowIds = if (hadSubscription) setOf(showId) else emptySet()
             )
         }
     }
@@ -217,11 +414,27 @@ class LocalPodcastStore internal constructor(private val persistence: LocalLibra
 
     fun recordPlaybackHistory(episode: PodcastItem, playedAtMs: Long = System.currentTimeMillis()) {
         if (episode.id.isBlank() || episode.title.isBlank()) return
-        mutate { current ->
+        synchronized(lock) {
+            val current = state
+            val head = current.snapshot.playbackHistory.firstOrNull()
+            if (head != null &&
+                head.episode.id == episode.id &&
+                (playedAtMs - head.playedAtMs) in 0L until HISTORY_WRITE_COALESCE_MS &&
+                head.episode.title == episode.title &&
+                head.episode.audio == episode.audio &&
+                head.episode.duration == episode.duration &&
+                head.episode.artwork == episode.artwork
+            ) {
+                return
+            }
             val entry = PlaybackHistoryEntry(episode, playedAtMs)
-            val next = (listOf(entry) + current.playbackHistory.filterNot { it.episode.id == episode.id })
+            val next = (listOf(entry) + current.snapshot.playbackHistory.filterNot { it.episode.id == episode.id })
                 .take(MAX_HISTORY_ITEMS)
-            current.copy(playbackHistory = next)
+            commitLocked(
+                previous = current,
+                next = current.snapshot.copy(playbackHistory = next),
+                requireSaved = false
+            )
         }
     }
 
@@ -232,11 +445,12 @@ class LocalPodcastStore internal constructor(private val persistence: LocalLibra
     fun updateShowSettings(showId: String, transform: (ShowSettings) -> ShowSettings) {
         mutate { current ->
             val old = current.showSettings[showId] ?: ShowSettings(showId)
-            val updated = transform(old).copy(
+            val transformed = transform(old)
+            val updated = transformed.copy(
                 showId = showId,
-                tags = transform(old).tags.map(String::trim).filter(String::isNotBlank).distinct(),
-                skipIntroSeconds = transform(old).skipIntroSeconds.coerceIn(0, 600),
-                skipEndingSeconds = transform(old).skipEndingSeconds.coerceIn(0, 600)
+                tags = transformed.tags.map(String::trim).filter(String::isNotBlank).distinct(),
+                skipIntroSeconds = transformed.skipIntroSeconds.coerceIn(0, 600),
+                skipEndingSeconds = transformed.skipEndingSeconds.coerceIn(0, 600)
             )
             current.copy(showSettings = current.showSettings + (showId to updated))
         }
@@ -269,9 +483,10 @@ class LocalPodcastStore internal constructor(private val persistence: LocalLibra
     }
 
     fun opmlExportEntries(extraAppleShows: List<PodcastItem> = emptyList()): List<OpmlEntry> {
+        val snap = state.snapshot
         val entries = mutableListOf<OpmlEntry>()
-        snapshot.rssSubscriptions.forEach { sub ->
-            val group = snapshot.showSettings[sub.show.id]?.tags?.firstOrNull().orEmpty()
+        snap.rssSubscriptions.forEach { sub ->
+            val group = snap.showSettings[sub.show.id]?.tags?.firstOrNull().orEmpty()
             entries += OpmlEntry(
                 title = sub.show.title,
                 xmlUrl = sub.feedUrl,
@@ -279,9 +494,9 @@ class LocalPodcastStore internal constructor(private val persistence: LocalLibra
                 group = group
             )
         }
-        (snapshot.localFollowedShows + extraAppleShows).forEach { show ->
+        (snap.localFollowedShows + extraAppleShows).forEach { show ->
             if (show.feedUrl.isNotBlank()) {
-                val group = snapshot.showSettings[show.id]?.tags?.firstOrNull().orEmpty()
+                val group = snap.showSettings[show.id]?.tags?.firstOrNull().orEmpty()
                 entries += OpmlEntry(
                     title = show.title,
                     xmlUrl = show.feedUrl,
@@ -293,46 +508,191 @@ class LocalPodcastStore internal constructor(private val persistence: LocalLibra
         return entries.distinctBy { rssSubscriptionKey(it.xmlUrl) }
     }
 
-    private fun mutate(requireSaved: Boolean = false, transform: (LocalLibrarySnapshot) -> LocalLibrarySnapshot) {
+    private fun mutate(
+        requireSaved: Boolean = false,
+        changedShowIds: Set<String> = emptySet(),
+        removedShowIds: Set<String> = emptySet(),
+        transform: (LocalLibrarySnapshot) -> LocalLibrarySnapshot
+    ) {
         synchronized(lock) {
-            val next = transform(snapshot)
-            runCatching { persistence.save(next, requireSaved) }.onFailure { if (requireSaved) throw it }
-            snapshot = next
-            _revision.value += 1
+            val current = state
+            val next = transform(current.snapshot)
+            commitLocked(
+                previous = current,
+                next = next,
+                requireSaved = requireSaved,
+                changedShowIds = changedShowIds,
+                removedShowIds = removedShowIds
+            )
         }
+    }
+
+    private fun commitLocked(
+        previous: StoreState,
+        next: LocalLibrarySnapshot,
+        requireSaved: Boolean,
+        changedShowIds: Set<String> = emptySet(),
+        removedShowIds: Set<String> = emptySet()
+    ) {
+        runCatching {
+            persistence.save(next, requireSaved, changedShowIds, removedShowIds)
+        }.onFailure {
+            if (requireSaved) throw it
+        }
+        state = StoreState(
+            snapshot = next,
+            index = LibraryIndex.build(next, previous.snapshot, previous.index)
+        )
+        _revision.value += 1
     }
 
     companion object {
         private const val MAX_HISTORY_ITEMS = 200
         private const val MAX_SEARCH_HISTORY = 12
+        internal const val HISTORY_WRITE_COALESCE_MS = 60_000L
     }
 }
 
-private class AtomicLibraryPersistence(private val storeFile: File) : LocalLibraryPersistence {
-    override fun load(): LocalLibrarySnapshot = runCatching {
-        val json = AtomicFile(storeFile).openRead().bufferedReader(Charsets.UTF_8).use { it.readText() }
-        LocalLibraryCodec.decode(JSONObject(json))
-    }.getOrDefault(LocalLibrarySnapshot())
+internal class SplitFileLibraryPersistence(private val rootDir: File) : LocalLibraryPersistence {
+    internal val metaFile: File = File(rootDir, META_FILE_NAME)
+    internal val legacyFile: File = File(rootDir, LEGACY_FILE_NAME)
+    internal val showsDir: File = File(rootDir, SHOWS_DIR_NAME)
+
+    internal fun showArchiveFile(showId: String): File =
+        File(showsDir, showArchiveFileName(showId))
+
+    override fun load(): LocalLibrarySnapshot {
+        if (metaFile.exists()) {
+            return runCatching {
+                val metaRoot = JSONObject(metaFile.readText(Charsets.UTF_8))
+                LocalLibraryCodec.decodeMeta(metaRoot) { showId ->
+                    loadShowArchive(showId)
+                }
+            }.getOrDefault(LocalLibrarySnapshot())
+        }
+        return runCatching {
+            val legacyJson = readLegacyAtomicFile(legacyFile) ?: return LocalLibrarySnapshot()
+            LocalLibraryCodec.decode(JSONObject(legacyJson))
+        }.getOrDefault(LocalLibrarySnapshot())
+    }
 
     override fun save(data: LocalLibrarySnapshot, requireVerified: Boolean) {
-        val bytes = LocalLibraryCodec.encode(data).toString().toByteArray(Charsets.UTF_8)
-        val atomic = AtomicFile(storeFile)
-        val stream = atomic.startWrite()
-        try {
-            stream.write(bytes)
-            // AtomicFile.finishWrite may only log sync/rename failures. For operations
-            // that promise a durable change, surface a sync exception before committing.
-            if (requireVerified) stream.fd.sync()
-            atomic.finishWrite(stream)
-        } catch (e: Exception) {
-            atomic.failWrite(stream)
-            throw e
+        val activeShowIds = data.rssSubscriptions.mapTo(linkedSetOf()) { it.show.id }
+        save(
+            data = data,
+            requireVerified = requireVerified,
+            changedShowIds = activeShowIds,
+            removedShowIds = emptySet()
+        )
+        val activeFileNames = activeShowIds.mapTo(mutableSetOf()) { showArchiveFileName(it) }
+        showsDir.listFiles()?.forEach { file ->
+            if (file.isFile && file.name.endsWith(".json") && file.name !in activeFileNames) {
+                file.delete()
+            }
         }
-        // Read after finishWrite, never during a write. A successful return alone
-        // does not prove that AtomicFile actually replaced its previous base file.
-        if (requireVerified && !atomic.openRead().use { it.readBytes() }.contentEquals(bytes)) {
+    }
+
+    override fun save(
+        data: LocalLibrarySnapshot,
+        requireVerified: Boolean,
+        changedShowIds: Set<String>,
+        removedShowIds: Set<String>
+    ) {
+        val needsInitialV2Flush = !metaFile.exists()
+        val subsByShowId = data.rssSubscriptions.associateBy { it.show.id }
+        val showIdsToWrite = if (needsInitialV2Flush) {
+            subsByShowId.keys
+        } else {
+            changedShowIds.filterTo(linkedSetOf()) { it in subsByShowId }
+        }
+
+        if (showIdsToWrite.isNotEmpty()) {
+            if (!showsDir.exists() && !showsDir.mkdirs() && !showsDir.exists()) {
+                throw IOException("Unable to create show archive directory: ${showsDir.absolutePath}")
+            }
+            for (showId in showIdsToWrite) {
+                val sub = subsByShowId[showId] ?: continue
+                val archiveBytes = LocalLibraryCodec.encodeShowArchive(sub).toString().toByteArray(Charsets.UTF_8)
+                val verifyShow = requireVerified && showId in changedShowIds
+                writeAtomically(showArchiveFile(showId), archiveBytes, requireVerified = verifyShow)
+            }
+        }
+
+        val metaBytes = LocalLibraryCodec.encodeMeta(data).toString().toByteArray(Charsets.UTF_8)
+        writeAtomically(metaFile, metaBytes, requireVerified = requireVerified)
+
+        for (removedId in removedShowIds) {
+            if (removedId !in subsByShowId) {
+                val archiveFile = showArchiveFile(removedId)
+                archiveFile.delete()
+                File(archiveFile.parentFile, "${archiveFile.name}.tmp").delete()
+            }
+        }
+    }
+
+    private fun loadShowArchive(showId: String): ShowArchive {
+        val file = showArchiveFile(showId)
+        if (!file.exists()) return ShowArchive()
+        return runCatching {
+            LocalLibraryCodec.decodeShowArchive(JSONObject(file.readText(Charsets.UTF_8)))
+        }.getOrDefault(ShowArchive())
+    }
+
+    private fun readLegacyAtomicFile(file: File): String? {
+        val legacyBackup = File("${file.path}.bak")
+        if (legacyBackup.exists()) {
+            if (file.exists()) file.delete()
+            legacyBackup.renameTo(file)
+        }
+        if (!file.exists()) return null
+        return file.readText(Charsets.UTF_8)
+    }
+
+    private fun writeAtomically(target: File, bytes: ByteArray, requireVerified: Boolean) {
+        val parent = target.parentFile
+        if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.exists()) {
+            throw IOException("Unable to create directory: ${parent.absolutePath}")
+        }
+        val tmp = File(parent, "${target.name}.tmp")
+        var committed = false
+        try {
+            FileOutputStream(tmp).use { stream ->
+                stream.write(bytes)
+                stream.flush()
+                // Surface a sync exception before committing operations that promise durability.
+                if (requireVerified) stream.fd.sync()
+            }
+            try {
+                Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            }
+            committed = true
+        } finally {
+            if (!committed) tmp.delete()
+        }
+        // Read after commit to verify the target file actually holds the written bytes.
+        if (requireVerified && !target.readBytes().contentEquals(bytes)) {
             throw IOException("Unable to verify saved local library")
         }
+    }
+
+    companion object {
+        internal const val META_FILE_NAME = "library-meta-v2.json"
+        internal const val LEGACY_FILE_NAME = "library-v1.json"
+        internal const val SHOWS_DIR_NAME = "shows"
+
+        internal fun showArchiveFileName(showId: String): String =
+            "${RssFeedParser.sha256Hex(showId).take(24)}.json"
     }
 }
 
@@ -411,6 +771,53 @@ internal object LocalLibraryCodec {
 
     fun decode(root: JSONObject): LocalLibrarySnapshot {
         val rss = root.optJSONArray("rssSubscriptions")?.items()?.mapNotNull { decodeSubscription(it) }.orEmpty()
+        return decodeCommonFields(root, rss)
+    }
+
+    fun encodeMeta(snapshot: LocalLibrarySnapshot): JSONObject = JSONObject()
+        .put("version", 2)
+        .put("rssSubscriptions", JSONArray().apply {
+            snapshot.rssSubscriptions.forEach { put(encodeSubscriptionMeta(it)) }
+        })
+        .put("localFollowedShows", JSONArray().apply {
+            snapshot.localFollowedShows.forEach { put(encodePodcastItem(it)) }
+        })
+        .put("localSavedEpisodes", JSONArray().apply {
+            snapshot.localSavedEpisodes.forEach { put(encodePodcastItem(it)) }
+        })
+        .put("playbackHistory", JSONArray().apply {
+            snapshot.playbackHistory.forEach { entry ->
+                put(JSONObject().put("episode", encodePodcastItem(entry.episode)).put("playedAtMs", entry.playedAtMs))
+            }
+        })
+        .put("showSettings", JSONArray().apply {
+            snapshot.showSettings.values.forEach { put(encodeShowSettings(it)) }
+        })
+        .put("searchHistory", JSONArray().apply {
+            snapshot.searchHistory.forEach { put(it) }
+        })
+        .put("showSortOrder", snapshot.showSortOrder.name)
+        .put("showFilterMode", snapshot.showFilterMode.name)
+
+    fun decodeMeta(root: JSONObject, archiveLoader: (String) -> ShowArchive): LocalLibrarySnapshot {
+        val rss = root.optJSONArray("rssSubscriptions")?.items()?.mapNotNull { obj ->
+            decodeSubscriptionMeta(obj, archiveLoader)
+        }.orEmpty()
+        return decodeCommonFields(root, rss)
+    }
+
+    fun encodeShowArchive(sub: RssSubscription): JSONObject = JSONObject()
+        .put("showId", sub.show.id)
+        .put("episodes", JSONArray().apply { sub.episodes.forEach { put(encodePodcastItem(it)) } })
+        .put("chapters", encodeChapters(sub.chaptersByEpisodeId))
+
+    fun decodeShowArchive(root: JSONObject): ShowArchive {
+        val episodes = root.optJSONArray("episodes")?.items()?.mapNotNull { decodePodcastItem(it) }.orEmpty()
+        val chapters = decodeChapters(root.optJSONObject("chapters"))
+        return ShowArchive(episodes = episodes, chaptersByEpisodeId = chapters)
+    }
+
+    private fun decodeCommonFields(root: JSONObject, rss: List<RssSubscription>): LocalLibrarySnapshot {
         val followed = root.optJSONArray("localFollowedShows")?.items()?.mapNotNull { decodePodcastItem(it) }.orEmpty()
         val saved = root.optJSONArray("localSavedEpisodes")?.items()?.mapNotNull { decodePodcastItem(it) }.orEmpty()
         val history = root.optJSONArray("playbackHistory")?.items()?.mapNotNull { obj ->
@@ -434,27 +841,67 @@ internal object LocalLibraryCodec {
         )
     }
 
-    private fun encodeSubscription(sub: RssSubscription): JSONObject = JSONObject()
+    private fun encodeSubscriptionMeta(sub: RssSubscription): JSONObject = JSONObject()
         .put("feedUrl", sub.feedUrl)
         .put("show", encodePodcastItem(sub.show))
-        .put("episodes", JSONArray().apply { sub.episodes.forEach { put(encodePodcastItem(it)) } })
-        .put("chapters", JSONObject().apply {
-            sub.chaptersByEpisodeId.forEach { (epId, list) ->
-                put(epId, JSONArray().apply {
-                    list.forEach { ch ->
-                        put(JSONObject().put("startMs", ch.startMs).put("title", ch.title).put("url", ch.url).put("imageUrl", ch.imageUrl))
-                    }
-                })
-            }
-        })
         .put("subscribedAtMs", sub.subscribedAtMs)
         .put("lastRefreshedMs", sub.lastRefreshedMs)
         .put("lastError", sub.lastError)
 
+    private fun encodeSubscription(sub: RssSubscription): JSONObject = encodeSubscriptionMeta(sub)
+        .put("episodes", JSONArray().apply { sub.episodes.forEach { put(encodePodcastItem(it)) } })
+        .put("chapters", encodeChapters(sub.chaptersByEpisodeId))
+
     private fun decodeSubscription(obj: JSONObject): RssSubscription? = runCatching {
         val show = decodePodcastItem(obj.getJSONObject("show")) ?: return null
         val episodes = obj.optJSONArray("episodes")?.items()?.mapNotNull { decodePodcastItem(it) }.orEmpty()
-        val chaptersObj = obj.optJSONObject("chapters")
+        val chaptersMap = decodeChapters(obj.optJSONObject("chapters"))
+        RssSubscription(
+            feedUrl = obj.getString("feedUrl"),
+            show = show,
+            episodes = episodes,
+            chaptersByEpisodeId = chaptersMap,
+            subscribedAtMs = obj.optLong("subscribedAtMs", 0L),
+            lastRefreshedMs = obj.optLong("lastRefreshedMs", 0L),
+            lastError = obj.optString("lastError")
+        )
+    }.getOrNull()
+
+    private fun decodeSubscriptionMeta(
+        obj: JSONObject,
+        archiveLoader: (String) -> ShowArchive
+    ): RssSubscription? = runCatching {
+        val show = decodePodcastItem(obj.getJSONObject("show")) ?: return null
+        val archive = archiveLoader(show.id)
+        RssSubscription(
+            feedUrl = obj.getString("feedUrl"),
+            show = show,
+            episodes = archive.episodes,
+            chaptersByEpisodeId = archive.chaptersByEpisodeId,
+            subscribedAtMs = obj.optLong("subscribedAtMs", 0L),
+            lastRefreshedMs = obj.optLong("lastRefreshedMs", 0L),
+            lastError = obj.optString("lastError")
+        )
+    }.getOrNull()
+
+    private fun encodeChapters(chaptersByEpisodeId: Map<String, List<EpisodeChapter>>): JSONObject =
+        JSONObject().apply {
+            chaptersByEpisodeId.forEach { (epId, list) ->
+                put(epId, JSONArray().apply {
+                    list.forEach { ch ->
+                        put(
+                            JSONObject()
+                                .put("startMs", ch.startMs)
+                                .put("title", ch.title)
+                                .put("url", ch.url)
+                                .put("imageUrl", ch.imageUrl)
+                        )
+                    }
+                })
+            }
+        }
+
+    private fun decodeChapters(chaptersObj: JSONObject?): Map<String, List<EpisodeChapter>> {
         val chaptersMap = linkedMapOf<String, List<EpisodeChapter>>()
         chaptersObj?.keys()?.forEach { epId ->
             val list = chaptersObj.optJSONArray(epId)?.items()?.mapNotNull { ch ->
@@ -468,16 +915,8 @@ internal object LocalLibraryCodec {
             }.orEmpty()
             if (list.isNotEmpty()) chaptersMap[epId] = list
         }
-        RssSubscription(
-            feedUrl = obj.getString("feedUrl"),
-            show = show,
-            episodes = episodes,
-            chaptersByEpisodeId = chaptersMap,
-            subscribedAtMs = obj.optLong("subscribedAtMs", 0L),
-            lastRefreshedMs = obj.optLong("lastRefreshedMs", 0L),
-            lastError = obj.optString("lastError")
-        )
-    }.getOrNull()
+        return chaptersMap
+    }
 
     private fun encodeShowSettings(s: ShowSettings): JSONObject = JSONObject()
         .put("showId", s.showId)

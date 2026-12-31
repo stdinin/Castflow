@@ -153,4 +153,148 @@ class RssFeedParserTest {
             // expected
         }
     }
+
+    @Test fun parsesXiaoyuzhouStyleFeedWithTranscriptsContentEncodedControlCharsAndMultipleEnclosures() {
+        val xml = "\uFEFF" + """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0"
+                 xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"
+                 xmlns:content="http://purl.org/rss/1.0/modules/content/"
+                 xmlns:media="http://search.yahoo.com/mrss/"
+                 xmlns:podcast="https://podcastindex.org/namespace/1.0">
+              <channel>
+                <title><![CDATA[声东击西 &#8211; 科技 &amp; 文化]]></title>
+                <link>https://www.xiaoyuzhoufm.com/podcast/cv4bkgpuglwp</link>
+                <language>zh-CN</language>
+                <itunes:author>徐涛</itunes:author>
+                <itunes:image href="https://image.xyzcdn.net/show.jpg" />
+                <item>
+                  <title><![CDATA[Vol.200 深入聊聊 &#x2014; 音频生态]]></title>
+                  <guid isPermaLink="false">xyz-ep-200</guid>
+                  <pubDate>Thu,20 Feb 2025 08:00:00 +0800</pubDate>
+                  <description>简短摘要</description>
+                  <content:encoded><![CDATA[<p>完整 Shownotes${'\u000B'}内容</p><p>00:00 开场</p><p>15:30 深入讨论</p>]]></content:encoded>
+                  <enclosure url="https://image.xyzcdn.net/preview.jpg" length="12000" type="image/jpeg" />
+                  <enclosure url="https://media.xyzcdn.net/ep200.m4a" length="54321000" type="audio/mp4" />
+                  <itunes:duration>1234.5</itunes:duration>
+                  <itunes:image href="https://image.xyzcdn.net/ep200.jpg" />
+                  <podcast:chapters url="https://cdn.example.com/ep200.txt" type="text/plain" />
+                  <podcast:chapters url="https://cdn.example.com/ep200.json" type="application/json+chapters" />
+                  <podcast:transcript url="https://cdn.example.com/ep200.vtt" type="text/vtt" language="zh-CN" />
+                </item>
+                <item>
+                  <title>Vol.200 Duplicate</title>
+                  <guid isPermaLink="false">xyz-ep-200</guid>
+                  <pubDate>Thu, 20 Feb 2025 08:00:00 +0800</pubDate>
+                  <enclosure url="https://media.xyzcdn.net/ep200-dup.m4a" length="100" type="audio/mp4" />
+                </item>
+                <item>
+                  <title>Vol.199 Media Fallback</title>
+                  <guid>xyz-ep-199</guid>
+                  <pubDate>2025-02-10T20:30:00+0800</pubDate>
+                  <media:content url="https://image.xyzcdn.net/ep199.png" medium="image" type="image/png" />
+                  <media:content url="https://media.xyzcdn.net/ep199.mp3" medium="audio" type="audio/mpeg" duration="42:15" fileSize="33221100" />
+                  <description></description>
+                  <content:encoded><![CDATA[<p>仅在 content:encoded 里的介绍</p>]]></content:encoded>
+                </item>
+              </channel>
+            </rss>
+        """.trimIndent()
+
+        val parsed = RssFeedParser.parse(xml, "https://feed.xyzfm.space/cv4bkgpuglwp")
+        assertEquals("声东击西 – 科技 & 文化", parsed.show.title)
+        assertEquals(2, parsed.episodes.size)
+
+        val ep200 = parsed.episodes[0]
+        assertEquals("Vol.200 深入聊聊 — 音频生态", ep200.title)
+        assertEquals("https://media.xyzcdn.net/ep200.m4a", ep200.audio)
+        assertEquals(54_321_000L, ep200.fileSizeBytes)
+        assertEquals(1_234_500L, ep200.duration)
+        assertEquals("https://image.xyzcdn.net/ep200.jpg", ep200.artwork)
+        assertEquals("https://cdn.example.com/ep200.json", ep200.chaptersUrl)
+        assertTrue(ep200.description.contains("完整 Shownotes内容"))
+        assertTrue(ep200.pubDateMs > 0L)
+        val transcripts = parsed.transcriptsByEpisodeId[ep200.id].orEmpty()
+        assertEquals(1, transcripts.size)
+        assertEquals("https://cdn.example.com/ep200.vtt", transcripts[0].url)
+        assertEquals("text/vtt", transcripts[0].type)
+        assertEquals("zh-CN", transcripts[0].language)
+
+        val ep199 = parsed.episodes[1]
+        assertEquals("https://media.xyzcdn.net/ep199.mp3", ep199.audio)
+        assertEquals(33_221_100L, ep199.fileSizeBytes)
+        assertEquals(2_535_000L, ep199.duration)
+        assertEquals("https://image.xyzcdn.net/show.jpg", ep199.artwork)
+        assertTrue(ep199.description.contains("仅在 content:encoded 里的介绍"))
+        assertTrue(ep200.pubDateMs > ep199.pubDateMs)
+    }
+
+    @Test fun parsesExtendedDurationAndDateFormatsAndRejectsNegatives() {
+        assertEquals(1_234_500L, RssFeedParser.parseDurationMs("1234.5"))
+        assertEquals(1_234_500L, RssFeedParser.parseDurationMs("1234.5s"))
+        assertEquals(3_723_130L, RssFeedParser.parseDurationMs("01:02:03.13"))
+        assertEquals(2_710_000L, RssFeedParser.parseDurationMs("45：10"))
+        assertEquals(0L, RssFeedParser.parseDurationMs("-10"))
+        assertEquals(0L, RssFeedParser.parseDurationMs("01:-20"))
+        assertEquals(0L, RssFeedParser.parseDurationMs("invalid 123"))
+
+        val utcMs = RssFeedParser.parseRssDateMs("Thu, 20 Feb 2025 00:00:00 UTC")
+        val plus8Ms = RssFeedParser.parseRssDateMs("Thu, 20 Feb 2025 08:00:00 +0800")
+        val plus8ColonMs = RssFeedParser.parseRssDateMs("Thu, 20 Feb 2025 08:00:00 +08:00")
+        val isoNoColonMs = RssFeedParser.parseRssDateMs("2025-02-20T08:00:00+0800")
+        val isoColonMs = RssFeedParser.parseRssDateMs("2025-02-20T08:00:00+08:00")
+        assertTrue(utcMs > 0L)
+        assertEquals(utcMs, plus8Ms)
+        assertEquals(utcMs, plus8ColonMs)
+        assertEquals(utcMs, isoNoColonMs)
+        assertEquals(utcMs, isoColonMs)
+        assertEquals(utcMs, RssFeedParser.parseRssDateMs("2025-02-20T00:00:00"))
+    }
+
+    @Test fun normalizesPublicFeedUrlsAndRejectsUnsafeSchemesOrPrivateHosts() {
+        assertEquals(
+            "https://feed.xyzfm.space/cv4bkgpuglwp",
+            RssFeedHttp.normalizePublicHttpsUrl("http://feed.xyzfm.space:80/cv4bkgpuglwp")
+        )
+        assertEquals(
+            "https://feed.xyzfm.space/cv4bkgpuglwp",
+            RssFeedHttp.normalizePublicHttpsUrl("feed:http://feed.xyzfm.space:80/cv4bkgpuglwp")
+        )
+        assertEquals(
+            "https://feed.xyzfm.space/cv4bkgpuglwp",
+            RssFeedHttp.normalizePublicHttpsUrl("feed:https://feed.xyzfm.space/cv4bkgpuglwp")
+        )
+        assertEquals(
+            "https://example.com/rss.xml",
+            RssFeedHttp.normalizePublicHttpsUrl("HTTPS://example.com/rss.xml")
+        )
+        assertEquals(
+            "https://example.com:8443/rss.xml",
+            RssFeedHttp.normalizePublicHttpsUrl("example.com:8443/rss.xml")
+        )
+        assertEquals(
+            "https://example.com/rss.xml",
+            RssFeedParser.canonicalFeedUrl("https://EXAMPLE.com/rss.xml/?#frag")
+        )
+
+        val rejected = listOf(
+            "mailto:user@example.com",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "ftp://example.com/feed.xml",
+            "http://localhost/feed.xml",
+            "http://127.0.0.1/feed.xml",
+            "https://192.168.1.2/feed.xml",
+            "https://nas.local/feed.xml",
+            "https://[::1]/feed.xml"
+        )
+        rejected.forEach { badUrl ->
+            try {
+                RssFeedHttp.normalizePublicHttpsUrl(badUrl)
+                fail("Expected unsafe URL to be rejected: $badUrl")
+            } catch (_: IllegalArgumentException) {
+                // expected
+            }
+        }
+    }
 }

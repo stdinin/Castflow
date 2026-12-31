@@ -3,7 +3,6 @@ package dev.podcast.nativeapp
 import java.io.StringReader
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
-import java.util.Locale
 import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
 import org.w3c.dom.Element
@@ -17,7 +16,7 @@ data class OpmlEntry(
 
 object OpmlCodec {
     fun parse(xml: String): List<OpmlEntry> {
-        val trimmed = xml.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        val trimmed = RssFeedParser.stripInvalidXmlChars(xml).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
         if (trimmed.isBlank()) return emptyList()
         val factory = DocumentBuilderFactory.newInstance().apply {
             isNamespaceAware = false
@@ -29,7 +28,8 @@ object OpmlCodec {
             runCatching { setAttribute("http://javax.xml.XMLConstants/property/accessExternalSchema", "") }
         }
         val doc = factory.newDocumentBuilder().parse(org.xml.sax.InputSource(StringReader(trimmed)))
-        val body = doc.getElementsByTagName("body").item(0) as? Element ?: doc.documentElement
+        val root = doc.documentElement ?: return emptyList()
+        val body = findBodyElement(root) ?: root
         val seen = linkedMapOf<String, OpmlEntry>()
 
         fun walk(parent: Element, currentGroup: String) {
@@ -40,21 +40,37 @@ object OpmlCodec {
                     walk(node, currentGroup)
                     continue
                 }
-                val xmlUrl = attrIgnoreCase(node, "xmlUrl").trim()
+                val rawXmlUrl = attrIgnoreCase(node, "xmlUrl").trim()
                 val title = attrIgnoreCase(node, "title").trim()
                     .ifBlank { attrIgnoreCase(node, "text").trim() }
                 val htmlUrl = attrIgnoreCase(node, "htmlUrl").trim()
-                if (xmlUrl.isNotBlank()) {
+                if (rawXmlUrl.isNotBlank()) {
+                    val xmlUrl = normalizeOpmlFeedUrl(rawXmlUrl)
                     val key = rssSubscriptionKey(xmlUrl)
-                    seen.putIfAbsent(
-                        key,
-                        OpmlEntry(
-                            title = title.ifBlank { xmlUrl },
-                            xmlUrl = xmlUrl,
-                            htmlUrl = htmlUrl,
-                            group = currentGroup
-                        )
+                    val incoming = OpmlEntry(
+                        title = title.ifBlank { xmlUrl },
+                        xmlUrl = xmlUrl,
+                        htmlUrl = htmlUrl,
+                        group = currentGroup
                     )
+                    val existing = seen[key]
+                    if (existing == null) {
+                        seen[key] = incoming
+                    } else {
+                        val preferIncomingUrl = !existing.xmlUrl.startsWith("https://", ignoreCase = true) &&
+                            incoming.xmlUrl.startsWith("https://", ignoreCase = true)
+                        val preferIncomingTitle = title.isNotBlank() &&
+                            (existing.title == existing.xmlUrl || existing.title == rawXmlUrl)
+                        seen[key] = existing.copy(
+                            title = if (preferIncomingTitle) title else existing.title,
+                            xmlUrl = if (preferIncomingUrl) incoming.xmlUrl else existing.xmlUrl,
+                            htmlUrl = existing.htmlUrl.ifBlank { incoming.htmlUrl },
+                            group = existing.group.ifBlank { incoming.group }
+                        )
+                    }
+                    if (node.hasChildNodes()) {
+                        walk(node, currentGroup)
+                    }
                 } else {
                     val nextGroup = title.ifBlank { currentGroup }
                     walk(node, nextGroup)
@@ -72,11 +88,19 @@ object OpmlCodec {
         createdAt: ZonedDateTime = ZonedDateTime.now()
     ): String {
         val unique = entries
+            .map {
+                it.copy(
+                    title = it.title.trim(),
+                    xmlUrl = it.xmlUrl.trim(),
+                    htmlUrl = it.htmlUrl.trim(),
+                    group = it.group.trim()
+                )
+            }
             .filter { it.xmlUrl.isNotBlank() }
             .distinctBy { rssSubscriptionKey(it.xmlUrl) }
         val dateString = createdAt.format(DateTimeFormatter.RFC_1123_DATE_TIME)
         val ungrouped = unique.filter { it.group.isBlank() }
-        val grouped = unique.filter { it.group.isNotBlank() }.groupBy { it.group.trim() }
+        val grouped = unique.filter { it.group.isNotBlank() }.groupBy { it.group }
 
         return buildString {
             appendLine("""<?xml version="1.0" encoding="UTF-8"?>""")
@@ -101,6 +125,22 @@ object OpmlCodec {
             appendLine("  </body>")
             appendLine("</opml>")
         }
+    }
+
+    private fun normalizeOpmlFeedUrl(rawXmlUrl: String): String {
+        if (rawXmlUrl.startsWith("https://", ignoreCase = true)) {
+            return if (rawXmlUrl.startsWith("https://")) rawXmlUrl else "https://" + rawXmlUrl.substring(8)
+        }
+        return runCatching { RssFeedHttp.normalizePublicHttpsUrl(rawXmlUrl) }.getOrDefault(rawXmlUrl)
+    }
+
+    private fun findBodyElement(root: Element): Element? {
+        val children = root.childNodes
+        for (i in 0 until children.length) {
+            val child = children.item(i) as? Element ?: continue
+            if (child.tagName.equals("body", ignoreCase = true)) return child
+        }
+        return null
     }
 
     private fun feedOutlineXml(entry: OpmlEntry): String {

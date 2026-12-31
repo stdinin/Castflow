@@ -65,22 +65,66 @@ class ProgressStore(context: Context) {
         // A service checkpoint may have been recorded while the remote read was in flight.
         return synchronized(lock) {
             val local = read(id)
-            val best = newerProgress(local, remote)
-            if (best != null && best !== local) accept(id, best)
+            val best = resolveProgressConflict(local, remote)
+            if (best != null && best !== local) {
+                accept(id, normalizedRemote(best))
+            }
             resumePosition(best)
         }
     }
 
     companion object {
+        internal const val CLOCK_SKEW_TOLERANCE_MS = 5_000L
+
         private val lock = Any()
         private val syncLock = Mutex()
 
-        internal fun newerProgress(local: JSONObject?, remote: JSONObject?): JSONObject? {
-            fun time(value: JSONObject?) = runCatching {
-                Instant.parse(value?.optString("recordedAtTimestamp"))
-            }.getOrDefault(Instant.EPOCH)
-            return if (remote != null && time(remote) > time(local)) remote else local
+        private fun parseTimestamp(value: JSONObject?): Instant = runCatching {
+            Instant.parse(value?.optString("recordedAtTimestamp"))
+        }.getOrDefault(Instant.EPOCH)
+
+        private fun normalizedRemote(remote: JSONObject): JSONObject =
+            JSONObject(remote.toString()).put("pending", false)
+
+        internal fun resolveProgressConflict(local: JSONObject?, remote: JSONObject?): JSONObject? {
+            if (remote == null) return local
+            if (local == null) return normalizedRemote(remote)
+
+            val localTime = parseTimestamp(local)
+            val remoteTime = parseTimestamp(remote)
+            val localPending = local.optBoolean("pending", false)
+
+            if (localPending) {
+                val threshold = runCatching { localTime.plusMillis(CLOCK_SKEW_TOLERANCE_MS) }
+                    .getOrDefault(Instant.MAX)
+                return if (remoteTime.isAfter(threshold)) {
+                    normalizedRemote(remote)
+                } else {
+                    local
+                }
+            }
+
+            return when {
+                remoteTime.isAfter(localTime) -> normalizedRemote(remote)
+                remoteTime.isBefore(localTime) -> local
+                else -> {
+                    val localCompleted = local.optBoolean("completed", false)
+                    val remoteCompleted = remote.optBoolean("completed", false)
+                    when {
+                        remoteCompleted && !localCompleted -> normalizedRemote(remote)
+                        localCompleted && !remoteCompleted -> local
+                        else -> {
+                            val localPos = local.optLong("positionInMilliseconds", 0L).coerceAtLeast(0L)
+                            val remotePos = remote.optLong("positionInMilliseconds", 0L).coerceAtLeast(0L)
+                            if (remotePos > localPos) normalizedRemote(remote) else local
+                        }
+                    }
+                }
+            }
         }
+
+        internal fun newerProgress(local: JSONObject?, remote: JSONObject?): JSONObject? =
+            resolveProgressConflict(local, remote)
 
         internal fun resumePosition(value: JSONObject?): Long =
             if (value?.optBoolean("completed") == true) 0 else value?.optLong("positionInMilliseconds")?.coerceAtLeast(0) ?: 0
@@ -109,14 +153,25 @@ class ProgressStore(context: Context) {
         }
     }
 
+    fun hasPending(): Boolean = synchronized(lock) {
+        hasPendingProgressRecords(prefs.all)
+    }
+
     internal fun pendingRecords(): List<Pair<String, JSONObject>> = synchronized(lock) {
         pendingProgressRecords(prefs.all).filter { (id, _) -> isAppleCatalogId(id) }
     }
 
     suspend fun flushPending(api: Api): Int {
         var synced = 0
-        pendingRecords().forEach { (id, value) ->
-            runCatching { sync(id, value, api) }.onSuccess { synced++ }
+        for ((id, value) in pendingRecords()) {
+            try {
+                sync(id, value, api)
+                synced++
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Keep flushing remaining pending checkpoints when one fails.
+            }
         }
         return synced
     }
@@ -129,4 +184,10 @@ internal fun pendingProgressRecords(values: Map<String, *>): List<Pair<String, J
     values.mapNotNull { (id, raw) ->
         val value = runCatching { JSONObject(raw as String) }.getOrNull()
         if (value?.optBoolean("pending") == true) id to value else null
+    }
+
+internal fun hasPendingProgressRecords(values: Map<String, *>): Boolean =
+    values.any { (id, raw) ->
+        isAppleCatalogId(id) &&
+            runCatching { JSONObject(raw as String).optBoolean("pending", false) }.getOrDefault(false)
     }

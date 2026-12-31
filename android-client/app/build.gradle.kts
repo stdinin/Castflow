@@ -1,9 +1,61 @@
+import org.gradle.api.GradleException
+import java.util.Properties
+
 plugins { id("com.android.application"); id("org.jetbrains.kotlin.android"); id("org.jetbrains.kotlin.plugin.compose") }
 
-val releaseKeystore = System.getenv("CASTFLOW_KEYSTORE_FILE")
-val releaseStorePassword = System.getenv("CASTFLOW_KEYSTORE_PASSWORD")
-val releaseKeyAlias = System.getenv("CASTFLOW_KEY_ALIAS")
-val releaseKeyPassword = System.getenv("CASTFLOW_KEY_PASSWORD")
+val keystorePropertiesFile = rootProject.file("keystore.properties")
+val keystoreProperties = Properties().apply {
+    if (keystorePropertiesFile.isFile) {
+        keystorePropertiesFile.inputStream().use(::load)
+    }
+}
+
+fun resolveSigningValue(envName: String, propertyName: String, trim: Boolean = false): String? {
+    val envValue = System.getenv(envName)?.let { if (trim) it.trim() else it }
+    if (!envValue.isNullOrEmpty()) return envValue
+    val propValue = keystoreProperties.getProperty(propertyName)?.let { if (trim) it.trim() else it }
+    return propValue?.takeIf { it.isNotEmpty() }
+}
+
+val releaseKeystorePath = resolveSigningValue("CASTFLOW_KEYSTORE_FILE", "storeFile", trim = true)
+val releaseKeystoreFile = releaseKeystorePath?.let { path ->
+    val expanded = if (path.startsWith("~/")) {
+        System.getProperty("user.home") + path.removePrefix("~")
+    } else {
+        path
+    }
+    rootProject.file(expanded)
+}
+val releaseStorePassword = resolveSigningValue("CASTFLOW_KEYSTORE_PASSWORD", "storePassword")
+val releaseKeyAlias = resolveSigningValue("CASTFLOW_KEY_ALIAS", "keyAlias", trim = true)
+val releaseKeyPassword = resolveSigningValue("CASTFLOW_KEY_PASSWORD", "keyPassword")
+val hasReleaseSigningConfig = releaseKeystoreFile != null &&
+    releaseKeystoreFile.isFile &&
+    releaseStorePassword != null &&
+    releaseKeyAlias != null &&
+    releaseKeyPassword != null
+val requireReleaseSigning = providers.gradleProperty("requireReleaseSigning")
+    .map { it.equals("true", ignoreCase = true) }
+    .orElse(false)
+    .get()
+
+if (requireReleaseSigning && !hasReleaseSigningConfig) {
+    val detail = when {
+        releaseKeystorePath == null ||
+            releaseStorePassword == null ||
+            releaseKeyAlias == null ||
+            releaseKeyPassword == null ->
+            "Configure CASTFLOW_KEYSTORE_FILE, CASTFLOW_KEYSTORE_PASSWORD, CASTFLOW_KEY_ALIAS, " +
+                "and CASTFLOW_KEY_PASSWORD environment variables, or create an untracked " +
+                "android-client/keystore.properties file."
+        releaseKeystoreFile?.isFile != true ->
+            "Configured keystore file does not exist: ${releaseKeystoreFile?.absolutePath}"
+        else -> "Release signing configuration is incomplete."
+    }
+    throw GradleException(
+        "Release signing is required (-PrequireReleaseSigning=true) but castflowRelease is not configured. $detail"
+    )
+}
 
 android {
     namespace = "dev.podcast.nativeapp"
@@ -12,14 +64,14 @@ android {
         applicationId = "dev.podcast.nativeapp"
         minSdk = 29
         targetSdk = 36
-        versionCode = 10400
-        versionName = "1.4.0"
+        versionCode = 10500
+        versionName = "1.5.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     signingConfigs {
-        if (releaseKeystore != null && releaseStorePassword != null && releaseKeyAlias != null && releaseKeyPassword != null) {
+        if (hasReleaseSigningConfig) {
             create("castflowRelease") {
-                storeFile = file(releaseKeystore)
+                storeFile = releaseKeystoreFile
                 storePassword = releaseStorePassword
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword

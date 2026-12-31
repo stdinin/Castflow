@@ -1,7 +1,12 @@
 package dev.podcast.nativeapp
 
 import android.content.Context
+import android.content.Intent
 import android.media.audiofx.LoudnessEnhancer
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -12,17 +17,23 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import java.nio.ByteBuffer
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,6 +43,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -127,6 +139,112 @@ internal class MonoDownmixAudioProcessor : BaseAudioProcessor() {
 }
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+internal class PlaybackRecoveryPolicy(
+    private val backoffDelaysMs: List<Long> = DEFAULT_BACKOFF_DELAYS_MS
+) {
+    companion object {
+        val DEFAULT_BACKOFF_DELAYS_MS: List<Long> = listOf(2_000L, 5_000L, 10_000L)
+
+        fun isRecoverableError(errorCode: Int, httpStatusCode: Int? = null): Boolean {
+            return when (errorCode) {
+                PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+                PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+                PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE -> true
+                PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
+                    httpStatusCode != null && (httpStatusCode == 408 || httpStatusCode == 429 || httpStatusCode in 500..599)
+                else -> false
+            }
+        }
+
+        fun extractHttpStatusCode(error: Throwable?): Int? {
+            var current: Throwable? = error
+            var depth = 0
+            while (current != null && depth < 10) {
+                if (current is HttpDataSource.InvalidResponseCodeException) {
+                    return current.responseCode
+                }
+                current = current.cause
+                depth++
+            }
+            return null
+        }
+
+        fun isRecoverable(error: PlaybackException): Boolean =
+            isRecoverableError(error.errorCode, extractHttpStatusCode(error))
+    }
+
+    sealed class Decision {
+        data class RetryAfter(val delayMs: Long, val attempt: Int) : Decision()
+        data object WaitForNetwork : Decision()
+        data object GiveUp : Decision()
+    }
+
+    var pendingRecovery: Boolean = false
+        private set
+    var pendingRecoveryMediaId: String? = null
+        private set
+    var pendingRecoveryPositionMs: Long = 0L
+        private set
+    var timedAttempts: Int = 0
+        private set
+
+    fun onError(
+        errorCode: Int,
+        httpStatusCode: Int? = null,
+        wantsPlayback: Boolean,
+        mediaId: String?,
+        positionMs: Long
+    ): Decision {
+        if (!wantsPlayback || !isRecoverableError(errorCode, httpStatusCode)) {
+            reset()
+            return Decision.GiveUp
+        }
+        val safePosition = positionMs.coerceAtLeast(0L)
+        if (!pendingRecovery || pendingRecoveryMediaId != mediaId) {
+            pendingRecoveryMediaId = mediaId
+            pendingRecoveryPositionMs = safePosition
+            timedAttempts = 0
+        } else if (safePosition > 0L) {
+            pendingRecoveryPositionMs = safePosition
+        }
+        pendingRecovery = true
+        return if (timedAttempts < backoffDelaysMs.size) {
+            val delay = backoffDelaysMs[timedAttempts]
+            timedAttempts += 1
+            Decision.RetryAfter(delayMs = delay, attempt = timedAttempts)
+        } else {
+            Decision.WaitForNetwork
+        }
+    }
+
+    fun onNetworkAvailable(): Boolean {
+        if (!pendingRecovery) return false
+        timedAttempts = 0
+        return true
+    }
+
+    fun onPlaybackRecovered() {
+        reset()
+    }
+
+    fun onMediaItemChanged(newMediaId: String?) {
+        if (pendingRecoveryMediaId != null && newMediaId != pendingRecoveryMediaId) {
+            reset()
+        } else if (!pendingRecovery) {
+            timedAttempts = 0
+        }
+    }
+
+    fun reset() {
+        pendingRecovery = false
+        pendingRecoveryMediaId = null
+        pendingRecoveryPositionMs = 0L
+        timedAttempts = 0
+    }
+}
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class PlaybackService : MediaSessionService() {
     companion object {
         var active: PlaybackService? = null
@@ -157,6 +275,9 @@ class PlaybackService : MediaSessionService() {
 
     private val handler = Handler(Looper.getMainLooper())
     private val monoProcessor = MonoDownmixAudioProcessor()
+    private val recoveryPolicy = PlaybackRecoveryPolicy()
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var loudnessEnhancer: LoudnessEnhancer? = null
     private var loudnessSessionId: Int = C.AUDIO_SESSION_ID_UNSET
     private var session: MediaSession? = null
@@ -178,6 +299,8 @@ class PlaybackService : MediaSessionService() {
     private var lastActiveMediaId: String? = null
     private var lastActiveDurationMs: Long = 0L
     private var temporarySpeed: Float? = null
+
+    private val recoveryRetryRunnable = Runnable { attemptPlaybackRecovery() }
 
     private val sleepTick = object : Runnable {
         override fun run() {
@@ -475,6 +598,71 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
+    private fun attemptPlaybackRecovery() {
+        handler.removeCallbacks(recoveryRetryRunnable)
+        val player = session?.player ?: return
+        if (!recoveryPolicy.pendingRecovery) return
+        if (player.mediaItemCount == 0) {
+            recoveryPolicy.reset()
+            return
+        }
+        val expectedMediaId = recoveryPolicy.pendingRecoveryMediaId
+        val currentMediaId = player.currentMediaItem?.mediaId
+        if (expectedMediaId != null && currentMediaId != expectedMediaId) {
+            recoveryPolicy.reset()
+            return
+        }
+        if (player.playbackState == Player.STATE_READY && player.isPlaying) {
+            recoveryPolicy.onPlaybackRecovered()
+            return
+        }
+        val savedPos = recoveryPolicy.pendingRecoveryPositionMs.coerceAtLeast(0L)
+        player.seekTo(savedPos)
+        player.prepare()
+        player.play()
+    }
+
+    private fun registerNetworkCallback() {
+        runCatching {
+            val manager = getSystemService(ConnectivityManager::class.java) ?: return
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                .build()
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    handler.post {
+                        if (recoveryPolicy.onNetworkAvailable()) {
+                            attemptPlaybackRecovery()
+                        }
+                    }
+                    if (progress.hasPending() && graph.mediaUserToken() != null) {
+                        syncScope.launch {
+                            syncLock.withLock {
+                                if (progress.hasPending()) {
+                                    runCatching { progress.flushPending(api) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            manager.registerNetworkCallback(request, callback)
+            connectivityManager = manager
+            networkCallback = callback
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val callback = networkCallback
+        val manager = connectivityManager
+        networkCallback = null
+        connectivityManager = null
+        if (callback != null && manager != null) {
+            runCatching { manager.unregisterNetworkCallback(callback) }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         active = this
@@ -490,7 +678,19 @@ class PlaybackService : MediaSessionService() {
                     .build()
             }
         }
-        val player = ExoPlayer.Builder(this, renderersFactory).build()
+        val okHttpClient = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+        val okHttpFactory = OkHttpDataSource.Factory(okHttpClient)
+        val dataSourceFactory = DefaultDataSource.Factory(this, okHttpFactory)
+        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
+        val player = ExoPlayer.Builder(this, renderersFactory)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .build()
+        player.setWakeMode(C.WAKE_MODE_NETWORK)
         player.setAudioAttributes(
             AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA)
@@ -502,9 +702,9 @@ class PlaybackService : MediaSessionService() {
         val activity = android.app.PendingIntent.getActivity(
             this,
             1,
-            android.content.Intent(this, MainActivity::class.java)
+            Intent(this, MainActivity::class.java)
                 .setAction("dev.podcast.OPEN_PLAYER")
-                .addFlags(android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP or android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
             android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
         )
         session = MediaSession.Builder(this, player)
@@ -541,7 +741,11 @@ class PlaybackService : MediaSessionService() {
                     pubDateMs = item.optLong("pubDateMs", 0L),
                     chaptersUrl = item.optString("chaptersUrl")
                 )
-                buildPodcastMediaItem(podcastItem, podcastItem.audio)
+                val resolvedAudioUri = podcastItem.id.takeIf(String::isNotBlank)
+                    ?.let { id -> runCatching { downloads.localAudioUri(id) }.getOrNull() }
+                    ?.takeIf(String::isNotBlank)
+                    ?: podcastItem.audio
+                buildPodcastMediaItem(podcastItem, resolvedAudioUri)
             }
             if (restored.isNotEmpty()) {
                 val restoredIndex = prefs.getInt("index", 0).coerceIn(0, restored.lastIndex)
@@ -556,12 +760,36 @@ class PlaybackService : MediaSessionService() {
             }
         }
         applyAudioPreferences()
-        if (graph.mediaUserToken() != null) {
-            syncScope.launch { syncLock.withLock { runCatching { progress.flushPending(api) } } }
+        if (graph.mediaUserToken() != null && progress.hasPending()) {
+            syncScope.launch {
+                syncLock.withLock {
+                    if (progress.hasPending()) {
+                        runCatching { progress.flushPending(api) }
+                    }
+                }
+            }
         }
         player.addListener(object : Player.Listener {
             override fun onTimelineChanged(timeline: Timeline, reason: Int) {
                 checkpoint(includeQueueItems = true)
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                val decision = recoveryPolicy.onError(
+                    errorCode = error.errorCode,
+                    httpStatusCode = PlaybackRecoveryPolicy.extractHttpStatusCode(error),
+                    wantsPlayback = player.playWhenReady || recoveryPolicy.pendingRecovery,
+                    mediaId = player.currentMediaItem?.mediaId,
+                    positionMs = player.currentPosition.coerceAtLeast(0L)
+                )
+                handler.removeCallbacks(recoveryRetryRunnable)
+                when (decision) {
+                    is PlaybackRecoveryPolicy.Decision.RetryAfter -> {
+                        handler.postDelayed(recoveryRetryRunnable, decision.delayMs)
+                    }
+                    PlaybackRecoveryPolicy.Decision.WaitForNetwork -> Unit
+                    PlaybackRecoveryPolicy.Decision.GiveUp -> Unit
+                }
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -579,6 +807,10 @@ class PlaybackService : MediaSessionService() {
                 if (previousEndedAuto && !playbackPrefs.read().continuousPlayback) {
                     player.pause()
                 }
+                if (mediaItem?.mediaId != recoveryPolicy.pendingRecoveryMediaId) {
+                    handler.removeCallbacks(recoveryRetryRunnable)
+                    recoveryPolicy.onMediaItemChanged(mediaItem?.mediaId)
+                }
                 lastActiveMediaId = mediaItem?.mediaId?.takeIf(String::isNotBlank)
                 lastActiveDurationMs = mediaItem?.mediaMetadata?.extras?.getLong(EXTRA_DURATION, 0L) ?: 0L
                 temporarySpeed = null
@@ -595,6 +827,18 @@ class PlaybackService : MediaSessionService() {
             }
 
             override fun onEvents(player: Player, events: Player.Events) {
+                if (player.playbackState == Player.STATE_READY && player.isPlaying) {
+                    if (recoveryPolicy.pendingRecovery || recoveryPolicy.timedAttempts > 0) {
+                        handler.removeCallbacks(recoveryRetryRunnable)
+                        recoveryPolicy.onPlaybackRecovered()
+                    }
+                } else if (events.contains(Player.EVENT_PLAY_WHEN_READY_CHANGED) &&
+                    !player.playWhenReady &&
+                    recoveryPolicy.pendingRecovery
+                ) {
+                    handler.removeCallbacks(recoveryRetryRunnable)
+                    recoveryPolicy.reset()
+                }
                 val playingChanged = events.contains(Player.EVENT_IS_PLAYING_CHANGED)
                 if (playingChanged) {
                     handler.removeCallbacks(tick)
@@ -637,12 +881,24 @@ class PlaybackService : MediaSessionService() {
                 }
             }
         })
+        registerNetworkCallback()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val player = session?.player
+        if (player == null || !player.playWhenReady || player.mediaItemCount == 0 || player.playbackState == Player.STATE_ENDED) {
+            checkpoint(includeQueueItems = true, bounded = true)
+            stopSelf()
+        }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
 
     override fun onDestroy() {
         val finalCheckpoint = checkpoint(includeQueueItems = true, bounded = true)
+        unregisterNetworkCallback()
+        handler.removeCallbacks(recoveryRetryRunnable)
+        recoveryPolicy.reset()
         handler.removeCallbacks(tick)
         handler.removeCallbacks(sleepTick)
         handler.removeCallbacks(playbackMonitorTick)
@@ -651,6 +907,7 @@ class PlaybackService : MediaSessionService() {
         loudnessEnhancer = null
         active = null
         session?.run { player.release(); release() }
+        session = null
         if (finalCheckpoint != null) {
             finalCheckpoint.invokeOnCompletion { syncScope.cancel() }
         } else {

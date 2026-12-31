@@ -9,20 +9,47 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 private const val justPodLeftRight = "https://justpodmedia.com/rss/left-right.xml"
+private const val justPodLeftRightWww = "https://www.justpodmedia.com/rss/left-right.xml"
 private const val xyzLeftRight = "https://feed.xyzfm.space/cv4bkgpuglwp"
+private const val xyzFeedHost = "feed.xyzfm.space"
 
 internal fun rssSubscriptionKey(url: String): String {
-    val normalized = runCatching { RssFeedHttp.normalizePublicHttpsUrl(url) }.getOrDefault(url)
+    val trimmed = url.trim()
+    if (trimmed.isEmpty()) return ""
+    val normalized = runCatching { RssFeedHttp.normalizePublicHttpsUrl(trimmed) }.getOrDefault(trimmed)
     val canonical = RssFeedParser.canonicalFeedUrl(normalized)
-    return if (canonical == justPodLeftRight) xyzLeftRight else canonical
+    val withoutQuery = stripQueryIfPathPresent(canonical)
+    if (withoutQuery == justPodLeftRight || withoutQuery == justPodLeftRightWww) {
+        return xyzLeftRight
+    }
+    if (withoutQuery != null && runCatching { URI(withoutQuery).host }.getOrNull() == xyzFeedHost) {
+        return withoutQuery
+    }
+    return canonical
+}
+
+private fun stripQueryIfPathPresent(canonicalUrl: String): String? {
+    val uri = runCatching { URI(canonicalUrl) }.getOrNull() ?: return null
+    val scheme = uri.scheme ?: return null
+    val host = uri.host ?: return null
+    val path = uri.rawPath.orEmpty().trimEnd('/')
+    if (path.isBlank()) return null
+    val port = if (uri.port > 0 && !((scheme == "https" && uri.port == 443) || (scheme == "http" && uri.port == 80))) {
+        ":${uri.port}"
+    } else {
+        ""
+    }
+    return "$scheme://$host$port$path"
 }
 
 internal fun catalogShowId(show: PodcastItem): String? {
     if (show.type != "podcasts") return null
     if (isAppleCatalogId(show.id)) return show.id
-    val uri = runCatching { URI(show.url) }.getOrNull() ?: return null
-    if (uri.scheme != "https" || uri.host != "podcasts.apple.com") return null
-    val segment = uri.path.trimEnd('/').substringAfterLast('/')
+    val uri = runCatching { URI(show.url.trim()) }.getOrNull() ?: return null
+    if (!uri.scheme.equals("https", ignoreCase = true) ||
+        !uri.host.equals("podcasts.apple.com", ignoreCase = true)
+    ) return null
+    val segment = uri.path.orEmpty().trimEnd('/').substringAfterLast('/')
     return segment.takeIf { it.startsWith("id") }?.drop(2)?.takeIf(::isAppleCatalogId)
 }
 
@@ -42,10 +69,13 @@ internal class RssSubscriptionSource(private val api: Api) {
         }
 
         val key = rssSubscriptionKey(feedUrl)
-        val searchTitle = title.trim().takeUnless { it == url.trim() || it == feedUrl }.orEmpty()
+        val searchTitle = title.trim().takeUnless {
+            it == url.trim() || it == feedUrl || rssSubscriptionKey(it) == key
+        }.orEmpty()
         val catalogIdForAlias = if (key == xyzLeftRight) "1493503146" else null
         // Catalog lookups are limited to known public feeds. Other RSS URLs are read directly.
-        if (URI(key).host != "feed.xyzfm.space" || (searchTitle.isBlank() && catalogIdForAlias == null)) {
+        val keyHost = runCatching { URI(key).host }.getOrNull()
+        if (keyHost != xyzFeedHost || (searchTitle.isBlank() && catalogIdForAlias == null)) {
             throw IOException("无法读取 RSS 订阅源", rssError)
         }
 
@@ -78,10 +108,23 @@ internal class RssSubscriptionSource(private val api: Api) {
 
 internal fun findRssCatalogMatch(feedUrl: String, response: JSONObject): JSONObject? {
     val key = rssSubscriptionKey(feedUrl)
-    return response.optJSONArray("results")?.items()?.firstOrNull { entry ->
+    if (key.isBlank()) return null
+    val podcasts = response.optJSONArray("results")?.items().orEmpty().filter { entry ->
         entry.optString("kind") == "podcast" &&
             isAppleCatalogId(entry.optString("collectionId")) &&
-            rssSubscriptionKey(entry.optString("feedUrl")) == key
+            entry.optString("feedUrl").isNotBlank()
+    }
+    podcasts.firstOrNull { entry ->
+        rssSubscriptionKey(entry.optString("feedUrl")) == key
+    }?.let { return it }
+
+    val targetBase = stripQueryIfPathPresent(key) ?: return null
+    val targetHasQuery = '?' in key
+    return podcasts.firstOrNull { entry ->
+        val entryKey = rssSubscriptionKey(entry.optString("feedUrl"))
+        val entryHasQuery = '?' in entryKey
+        if (targetHasQuery == entryHasQuery) return@firstOrNull false
+        stripQueryIfPathPresent(entryKey) == targetBase
     }
 }
 
@@ -90,19 +133,23 @@ internal fun rssFeedFromCatalog(
     listing: JSONObject,
     catalogEpisodes: List<PodcastItem>
 ): ParsedRssFeed {
-    val showId = RssFeedParser.showIdForUrl(feedUrl)
-    val title = listing.optString("collectionName")
-    val author = listing.optString("artistName")
-    val artwork = listing.optString("artworkUrl600")
+    val normalizedFeedUrl = feedUrl.trim()
+    val showId = RssFeedParser.showIdForUrl(normalizedFeedUrl)
+    val title = listing.optString("collectionName").trim()
+        .ifBlank { listing.optString("trackName").trim() }
+    val author = listing.optString("artistName").trim()
+    val artwork = listing.optString("artworkUrl600").trim()
+        .ifBlank { listing.optString("artworkUrl512").trim() }
+        .ifBlank { listing.optString("artworkUrl100").trim() }
     val episodes = catalogEpisodes.asSequence()
         .filter { it.type == "podcast-episodes" && it.id.isNotBlank() }
         .map { episode ->
-            val guid = episode.guid.ifBlank { "apple:${episode.id}" }
+            val guid = episode.guid.trim().ifBlank { "apple:${episode.id.trim()}" }
             episode.copy(
                 id = RssFeedParser.episodeIdFor(showId, guid, episode.audio, episode.title),
                 guid = guid,
                 showId = showId,
-                feedUrl = feedUrl,
+                feedUrl = normalizedFeedUrl,
                 author = episode.author.ifBlank { author },
                 artwork = episode.artwork.ifBlank { artwork }
             )
@@ -119,10 +166,10 @@ internal fun rssFeedFromCatalog(
         audio = "",
         description = "",
         duration = 0L,
-        url = listing.optString("collectionViewUrl").ifBlank { feedUrl },
+        url = listing.optString("collectionViewUrl").trim().ifBlank { normalizedFeedUrl },
         showId = showId,
-        feedUrl = feedUrl,
-        pubDateMs = episodes.firstOrNull()?.pubDateMs ?: 0L
+        feedUrl = normalizedFeedUrl,
+        pubDateMs = episodes.firstOrNull()?.pubDateMs?.coerceAtLeast(0L) ?: 0L
     )
-    return ParsedRssFeed(feedUrl, show, episodes)
+    return ParsedRssFeed(normalizedFeedUrl, show, episodes)
 }

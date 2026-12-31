@@ -79,7 +79,11 @@ jobs:
           echo "notes=docs/release-notes/$VERSION_NAME.md" >> "$GITHUB_OUTPUT"
       - name: Unit tests, lint and signed APK
         if: steps.signing.outputs.available == 'true'
-        run: ./gradlew testDebugUnitTest lintDebug assembleRelease --no-daemon
+        run: ./gradlew testDebugUnitTest lintDebug assembleRelease -PrequireReleaseSigning=true --no-daemon
+      - name: Python probe unit tests
+        if: steps.signing.outputs.available == 'true'
+        working-directory: .
+        run: python3 -m unittest test_probe_account test_probe_extended
       - name: Verify and stage release asset
         if: steps.signing.outputs.available == 'true'
         working-directory: .
@@ -87,7 +91,8 @@ jobs:
         run: |
           APK="android-client/app/build/outputs/apk/release/app-release.apk"
           test -f "$APK"
-          "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose "$APK"
+          APKSIGNER="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools/35.0.0/apksigner"
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
           cp "$APK" "Castflow-${{ steps.version.outputs.name }}.apk"
       - name: Publish GitHub release
         if: steps.signing.outputs.available == 'true'

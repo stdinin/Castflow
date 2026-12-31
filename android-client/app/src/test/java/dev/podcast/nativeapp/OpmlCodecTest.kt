@@ -85,4 +85,92 @@ class OpmlCodecTest {
 
         assertEquals("https://justpodmedia.com/rss/left-right.xml", OpmlCodec.parse(opml).single().xmlUrl)
     }
+
+    @Test fun parsesBomLeadingWhitespaceCaseInsensitiveAttributesAndNestedFolders() {
+        val opml = "\uFEFF  \n\t" + """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <OPML version="2.0">
+              <HEAD><TITLE>小宇宙导出</TITLE></HEAD>
+              <BODY>
+                <OUTLINE TEXT="中文播客">
+                  <outline title="">
+                    <outline text="科技商业">
+                      <outline type="rss" text="晚点聊" xmlurl="http://feed.xyzfm.space/abc12345/" htmlurl="https://www.xiaoyuzhoufm.com/podcast/abc12345" />
+                    </outline>
+                  </outline>
+                  <outline type="rss" TITLE="独立播客" XMLURL="HTTP://EXAMPLE.COM:80/rss.xml" HTMLURL="https://example.com" />
+                </OUTLINE>
+              </BODY>
+            </OPML>
+        """.trimIndent()
+
+        val entries = OpmlCodec.parse(opml)
+        assertEquals(2, entries.size)
+        assertEquals("晚点聊", entries[0].title)
+        assertEquals("https://feed.xyzfm.space/abc12345/", entries[0].xmlUrl)
+        assertEquals("https://www.xiaoyuzhoufm.com/podcast/abc12345", entries[0].htmlUrl)
+        assertEquals("科技商业", entries[0].group)
+
+        assertEquals("独立播客", entries[1].title)
+        assertEquals("https://EXAMPLE.COM/rss.xml", entries[1].xmlUrl)
+        assertEquals("中文播客", entries[1].group)
+    }
+
+    @Test fun deduplicatesHttpHttpsTrailingSlashCaseAndAliasesWhilePreservingMetadata() {
+        val opml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <opml version="2.0">
+              <body>
+                <outline type="rss" xmlUrl="http://feed.xyzfm.space/cv4bkgpuglwp/" />
+                <outline text="深度访谈">
+                  <outline type="rss" title="声东击西" xmlUrl="https://justpodmedia.com/rss/left-right.xml" htmlUrl="https://justpod.fm" />
+                </outline>
+                <outline type="rss" text="Another Show" xmlUrl="feed://example.com:80/show.xml/" />
+                <outline type="rss" text="Another Duplicate" xmlUrl="https://EXAMPLE.COM/show.xml" />
+              </body>
+            </opml>
+        """.trimIndent()
+
+        val entries = OpmlCodec.parse(opml)
+        assertEquals(2, entries.size)
+        assertEquals("声东击西", entries[0].title)
+        assertEquals("https://feed.xyzfm.space/cv4bkgpuglwp/", entries[0].xmlUrl)
+        assertEquals("https://justpod.fm", entries[0].htmlUrl)
+        assertEquals("深度访谈", entries[0].group)
+
+        assertEquals("Another Show", entries[1].title)
+        assertEquals("https://example.com/show.xml/", entries[1].xmlUrl)
+    }
+
+    @Test fun preservesUnsafeOrPrivateFeedUrlForImportTimeRejectionWithoutCrashing() {
+        val opml = """
+            <opml version="2.0"><body>
+              <outline text="Private Feed" xmlUrl="http://127.0.0.1/private.xml" />
+              <outline text="Valid Feed" xmlUrl="https://example.com/public.xml" />
+            </body></opml>
+        """.trimIndent()
+
+        val entries = OpmlCodec.parse(opml)
+        assertEquals(2, entries.size)
+        assertEquals("http://127.0.0.1/private.xml", entries[0].xmlUrl)
+        assertEquals("https://example.com/public.xml", entries[1].xmlUrl)
+    }
+
+    @Test fun rejectsXxeDoctypeInOpml() {
+        val xxe = """
+            <?xml version="1.0"?>
+            <!DOCTYPE opml [<!ENTITY secret SYSTEM "file:///etc/passwd">]>
+            <opml version="2.0"><body>
+              <outline text="&secret;" xmlUrl="https://example.com/feed.xml" />
+            </body></opml>
+        """.trimIndent()
+
+        var failed = false
+        try {
+            OpmlCodec.parse(xxe)
+        } catch (_: Exception) {
+            failed = true
+        }
+        assertTrue(failed)
+    }
 }

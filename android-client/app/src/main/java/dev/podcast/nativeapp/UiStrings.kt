@@ -485,7 +485,10 @@ internal val uiStringMappings = listOf(
     "%s 集单集" to R.string.enh_fmt_episode_count,
     "共发现 %s 个订阅源" to R.string.enh_fmt_opml_found,
     "已订阅 %s 个 RSS 源" to R.string.enh_fmt_rss_count,
-    "已占用 %s" to R.string.enh_fmt_storage_used
+    "已占用 %s" to R.string.enh_fmt_storage_used,
+    "无法确认已保存单集，请检查设备存储后重试" to R.string.favorite_save_unconfirmed,
+    "无法确认已取消保存，请检查设备存储后重试" to R.string.favorite_unsave_unconfirmed,
+    "不支持的订阅地址协议" to R.string.rss_unsupported_scheme
 )
 private val labels by lazy { uiStringMappings.toMap() }
 private val canonicalLabels by lazy { labels.entries.associate { editorialTitle(it.key) to it.value } }

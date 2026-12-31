@@ -4,6 +4,7 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -25,12 +26,27 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Install Android SDK
         run: sdkmanager 'platforms;android-36' 'build-tools;35.0.0'
-      - name: Unit tests, lint and APK
-        run: ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon
+      - name: Unit tests, lint, debug and performance APKs
+        run: ./gradlew testDebugUnitTest lintDebug assembleDebug assemblePerformance --no-daemon
       - name: Python probe unit tests
         working-directory: .
         run: python3 -m unittest test_probe_account test_probe_extended
-      - uses: actions/upload-artifact@v4
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
         with:
           name: Castflow-debug-apk
           path: android-client/app/build/outputs/apk/debug/app-debug.apk
+      - name: Upload performance APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Castflow-performance-apk
+          path: android-client/app/build/outputs/apk/performance/app-performance.apk
+      - name: Upload unit test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Castflow-unit-test-reports
+          if-no-files-found: ignore
+          path: |
+            android-client/app/build/reports/tests/testDebugUnitTest/
+            android-client/app/build/test-results/testDebugUnitTest/

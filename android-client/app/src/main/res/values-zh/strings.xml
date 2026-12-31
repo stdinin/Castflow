@@ -468,4 +468,7 @@
     <string name="player_all_chapters">查看全部 %1$d 个章节</string>
     <string name="player_time_jump">按时间跳转</string>
     <string name="player_current_chapter">当前章节</string>
+    <string name="favorite_save_unconfirmed">无法确认已保存单集，请检查设备存储后重试</string>
+    <string name="favorite_unsave_unconfirmed">无法确认已取消保存，请检查设备存储后重试</string>
+    <string name="rss_unsupported_scheme">不支持的订阅地址协议</string>
 </resources>
